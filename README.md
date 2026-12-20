@@ -24,7 +24,7 @@ Caddy L4 на `443/tcp` раскладывает соединения по SNI, 
 
 Оба способа ставят одну и ту же схему — разница только в том, сколько шагов вы делаете руками.
 
-> **Совместимость:** Panel `3.x`, Node `3.x`. По умолчанию закреплён `remnawave/node:3.4.4` (на 2026-11-03); исторически проверялось на Panel 3.0–3.2 / Node 3.0.0–3.1.1. Для другой версии задайте `NODE_IMAGE` (тег или `@sha256:`) и проверьте её. `smux`/`brutal` не нужны.
+> **Совместимость:** Panel `3.x`, Node `3.x`. По умолчанию закреплён `remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70` (на 2026-11-03); исторически проверялось на Panel 3.0–3.2 / Node 3.0.0–3.1.1. Для другой версии задайте `NODE_IMAGE` (тег или `@sha256:`) и проверьте её. `smux`/`brutal` не нужны.
 >
 > **Матрица (обновляйте при смене `NODE_IMAGE`):** Panel 3.x ↔ Node 3.4.4 ↔ Xray-core, поставляемый образом. Отдельно установщик не пинит версию Xray: она приходит внутри `remnawave/node`. Проверено на Xray `v26.7.28`; актуальный upstream на 2026-10-31 — `v26.10.31`. Перед обновлением образа прогоните smoke-тест: Config Profile → нода → хосты → подписка. При `CUSTOM_CORE_URL` версия Xray определяется сторонним бинарником — совместимость с профилем проверяйте отдельно.
 
@@ -165,7 +165,7 @@ REMNAWAVE_PANEL_URL=https://panel.example.com REMNAWAVE_API_TOKEN=xxxx \
 bash remnanode-setup.sh --quick --non-interactive --yes
 ```
 
-Для воспроизводимости зафиксируйте образ: `NODE_IMAGE=remnawave/node:3.4.4` (или `@sha256:`).
+Образ по умолчанию закреплён тегом и дайджестом (`remnawave/node:3.4.4@sha256:...`): тег в реестре можно перезаписать, дайджест — нет. Свой образ: `NODE_IMAGE=repo/node:tag@sha256:...`; если указать только тег, установщик предупредит о плавающей ссылке. Для `CUSTOM_CORE_URL` ссылка `releases/latest` тоже плавающая — для продакшена закрепляйте конкретный release URL.
 
 > **Безопасность токенов:** `CLOUDFLARE_API_TOKEN` и `REMNAWAVE_API_TOKEN` сохраняются в `/root/remnanode.env` (0600) для идемпотентного повторного запуска — ограничьте доступ к файлу и ротируйте токены при утечке. В логе `/var/log/remnanode-setup-*.log` токены не пишутся (ввод скрыт). Флаг `--api-token` удалён: токен в argv виден в `ps` и истории; используйте переменную окружения.
 
@@ -388,18 +388,24 @@ bash remnanode-setup.sh --reconfigure
 
 ### Периодический selfcheck
 
-`selfcheck.sh` в репозитории проверяет то, что установщик проверяет только при установке: срок сертификатов, локальный TLS self-steal, CDN-ответы `525/526/530`, слушатели и диск. Ничего не меняет и не требует токенов.
+`selfcheck.sh` в репозитории проверяет то, что установщик проверяет только при установке: срок сертификатов, локальный TLS self-steal, CDN-ответы `525/526/530`, слушатели, контейнер `remnanode` (статус, число перезапусков через `docker inspect`: `>=3` — предупреждение, `>=10` — ошибка, и совпадение образа контейнера с `NODE_IMAGE`), WARP и диск. Ничего не меняет и не требует токенов.
+
+Установщик сам кладёт копию скрипта в `/usr/local/bin/remnanode-selfcheck` и включает ежедневный таймер `remnanode-selfcheck.timer` (06:15 + случайная задержка до 30 минут, пропущенный запуск догоняется после перезагрузки). Отключить таймер: `SELFCHECK_TIMER=n`; своё расписание: `SELFCHECK_ON_CALENDAR='*-*-* 04:00:00'`. Результат запуска — в `journalctl -u remnanode-selfcheck`; при проблемах selfcheck возвращает ненулевой код, поэтому `systemctl --failed` тоже покажет сбой.
 
 ```bash
-bash selfcheck.sh            # читает /root/remnanode.env
-bash selfcheck.sh --quiet    # только проблемы
+bash selfcheck.sh                # читает /root/remnanode.env
+bash selfcheck.sh --quiet        # только проблемы
+bash selfcheck.sh --notify-test  # проверить канал уведомлений
 ```
 
-Код возврата: `0` — всё в порядке, `1` — предупреждения, `2` — ошибки. Порог: `<14` дней — предупреждение, `<7`/истёк — ошибка. Запускайте по cron/systemd timer, например раз в день:
+Код возврата: `0` — всё в порядке, `1` — предупреждения, `2` — ошибки. Порог: `<14` дней — предупреждение, `<7`/истёк — ошибка.
 
-```bash
-0 6 * * * /usr/bin/bash /opt/multi-protocol/selfcheck.sh --quiet >> /var/log/remnanode-selfcheck.log 2>&1
-```
+**Уведомления.** При предупреждениях и ошибках selfcheck (и таймер, и ручной запуск) отправляет сообщение, если в `/root/remnanode.env` (0600) или окружении заданы:
+
+- **Telegram:** `SELFCHECK_TELEGRAM_BOT_TOKEN` и `SELFCHECK_TELEGRAM_CHAT_ID` — сообщение уйдёт через `sendMessage` бота;
+- **Webhook:** `SELFCHECK_WEBHOOK_URL` — POST JSON `{"text": "..."}` на указанный URL (Slack/Discord-совместимые приёмники, свои боты).
+
+Токены передаются `curl` через временный config-файл (`-K`, 0600, удаляется после отправки) и не попадают в `ps` и логи. Значения из окружения установщика сохраняются в env-файл при установке; поменять их можно в `/root/remnanode.env` (после правки — `remnanode-selfcheck --notify-test`). Если канал не настроен, selfcheck работает молча, только код возврата и журнал.
 
 `526`/`525` на CDN-домене почти всегда означают, что origin-сертификат не продлился (проверьте `acme.sh --cron`, DNS-01 и Cloudflare SSL/TLS mode `Full (strict)`), а не проблему с клиентом.
 
@@ -417,7 +423,7 @@ bash selfcheck.sh --quiet    # только проблемы
 | `remnanode-setup.sh` | Запуск от `root` на ноде (шаг 3) | Готовый единый установщик (собран из `lib/`) |
 | `lib/*.sh` | Не загружается на ноду | Исходники установщика: header, common, wizard, Cloudflare, шаблоны, Panel API, Caddy, сертификаты, uninstall, main |
 | `build.sh` | Для разработки/CI | Собирает единый `remnanode-setup.sh` из `lib/*.sh` |
-| `selfcheck.sh` | Запуск на ноде (cron/systemd timer) | Проверка сертификатов, CDN 525/526, слушателей и диска |
+| `selfcheck.sh` | Ставится установщиком в `/usr/local/bin/remnanode-selfcheck` + таймер `remnanode-selfcheck.timer` | Проверка сертификатов, CDN 525/526, слушателей, WARP и диска; уведомления в Telegram/webhook |
 | `lib/45-warp.sh` | Не загружается на ноду | WARP: конфиг WireGuard, watchdog, CLI `remnawave-warp`, правила маршрутизации |
 | `self-steal-templates/*.html` | В панель не загружается | Темы фасада (`vaultdrop`, `mail`, `cloud`, `admin`, `docs`); `none` — свой сайт |
 
@@ -689,7 +695,8 @@ bash remnanode-setup.sh --non-interactive --yes
 --force-dns           продолжить при несовпадении DNS
 --keep-build-tools    не удалять Go, xcaddy, build-essential и кэши сборки (по умолчанию удаляются)
 --ssh-port N          SSH-порт для UFW
---node-image REF      образ ноды; по умолчанию remnawave/node:3.4.4
+--node-image REF      образ ноды; по умолчанию remnawave/node:3.4.4@sha256:...
+--no-save-token       не записывать токены Cloudflare и панели в env-файл (только в памяти)
 --custom-core-url URL кастомный Xray-core: uwuray или https:// URL бинарника
 --self-steal-template T  тема фасада (vaultdrop, mail, cloud, admin, docs, none — свой сайт)
 --min-client-ver X.Y.Z   минимальная версия клиента REALITY (по умолчанию 0.0.0 — совместимо с Mihomo)
@@ -708,7 +715,8 @@ bash remnanode-setup.sh --non-interactive --yes
 --advanced            расширенный режим мастера: все вопросы по блокам
 --uninstall           удалить managed-компоненты (нода, Caddyfile, сертификаты, UFW, env); пакеты остаются
 --reconfigure         интерактивно изменить настройки установленной ноды (фасад, XHTTP/CDN, WARP, minClientVer, ACME)
---dry-run             показать план --uninstall без изменений
+--restore-backup FILE восстановить конфигурацию из снимка (проверяет пути/типы; UFW не трогает)
+--dry-run             показать план --uninstall или --restore-backup без изменений
 --version             показать версию/ревизию
 -y, --yes             подтвердить yes/no
 --non-interactive     из env/дефолтов
@@ -717,7 +725,7 @@ bash remnanode-setup.sh --non-interactive --yes
 
 Переменные: `BASE_DOMAIN`, `PREFIX`, `SELF_STEAL_HOST`, `ENABLE_XHTTP`, `XHTTP_SNI`, `XHTTP_PATH`, `REALITY_MIN_CLIENT_VER`, `XHTTP_TARGET`, `ENABLE_CDN`, `CDN_HOST`, `CDN_TRANSPORT`, `CDN_WS_PATH`, `CDN_XHTTP_PATH`, `CDN_GRPC_PATH`,
 `ENABLE_WARP`, `WARP_ROUTE_MODE`, `WARP_FWMARK`, `WARP_TABLE`, `WARP_MTU`, `WARP_IFACE`,
-`WARP_ROUTE_DOMAINS`, `WARP_ROUTE_GEOSITE`, `WARP_LICENSE`, `WGCF_VERSION`, `PANEL_IP`, `NODE_API_PORT`, `SECRET_KEY`, `NODE_IMAGE`, `CUSTOM_CORE_URL`, `SELF_STEAL_TEMPLATE`, `SELF_STEAL_TEMPLATE_URL`, `SELF_STEAL_ROOT`, `MULTISELECT_TEMPLATE_URL`, `SELF_STEAL_RAW_BASE`, `NODE_TAG`, `ACME_METHOD`, `XRAY_LOG_DIR`, `XCADDY_VERSION`, `CADDY_VERSION`, `CADDY_L4_VERSION`, `DOCKER_INSTALL_URL`, `DOCKER_INSTALL_SHA256`, `ACME_INSTALL_URL`, `ACME_INSTALL_SHA256`, `ACME_AUTO_UPGRADE`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE`, `REMNAWAVE_PANEL_URL`, `REMNAWAVE_API_TOKEN`, `REMNAWAVE_AUTO_SETUP`, `QUICK_SETUP`, `XRAY_TEMPLATE_CHOICE`, `NODE_DIR`, `CERT_DIR`, `ENV_STORE`, `KEEP_BUILD_TOOLS`. Логические понимают `y/yes/1/true/on`/`n/no/0/false/off`. `SERVER_IP` из env важнее автодетекта (для NAT).
+`WARP_ROUTE_DOMAINS`, `WARP_ROUTE_GEOSITE`, `WARP_LICENSE`, `WGCF_VERSION`, `PANEL_IP`, `NODE_API_PORT`, `SECRET_KEY`, `NODE_IMAGE`, `CUSTOM_CORE_URL`, `SELF_STEAL_TEMPLATE`, `SELF_STEAL_TEMPLATE_URL`, `SELF_STEAL_ROOT`, `MULTISELECT_TEMPLATE_URL`, `SELF_STEAL_RAW_BASE`, `NODE_TAG`, `ACME_METHOD`, `XRAY_LOG_DIR`, `XCADDY_VERSION`, `CADDY_VERSION`, `CADDY_L4_VERSION`, `DOCKER_INSTALL_URL`, `DOCKER_INSTALL_SHA256`, `ACME_INSTALL_URL`, `ACME_INSTALL_SHA256`, `ACME_AUTO_UPGRADE`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE`, `REMNAWAVE_PANEL_URL`, `REMNAWAVE_API_TOKEN`, `REMNAWAVE_AUTO_SETUP`, `QUICK_SETUP`, `XRAY_TEMPLATE_CHOICE`, `NODE_DIR`, `CERT_DIR`, `ENV_STORE`, `KEEP_BUILD_TOOLS`, `SAVE_TOKENS`, `BACKUP_DIR`, `BACKUP_KEEP`. Логические понимают `y/yes/1/true/on`/`n/no/0/false/off`. `SERVER_IP` из env важнее автодетекта (для NAT).
 
 ## Внешние источники и воспроизводимость
 
@@ -731,7 +739,7 @@ bash remnanode-setup.sh --non-interactive --yes
 | `mholt/caddy-l4` | layer4 | `CADDY_L4_VERSION` |
 | `raw.githubusercontent.com` | темы и `Multiselect.json` | `SELF_STEAL_RAW_BASE`/`MULTISELECT_TEMPLATE_URL` |
 | `MakostaDev/UwURay` или свой URL | кастомный Xray-core (`CUSTOM_CORE_URL`) | закрепить конкретный release URL; SHA256 установщик не проверяет |
-| реестр образов | `remnawave/node` | `NODE_IMAGE` (`@sha256:`) |
+| реестр образов | `remnawave/node` | по умолчанию закреплён `remnawave/node:3.4.4@sha256:...`; свой — `NODE_IMAGE` с `@sha256:` |
 
 `bash <(curl …)` доверяет `main`; для аудита — качайте, проверяйте, запускайте из клона. Версии связаны: Caddy ≥2.11.6 требует Go ≥1.26 (проверка в CI).
 
@@ -792,12 +800,14 @@ bash remnanode-setup.sh --non-interactive --yes
 - `.env` 0600, лог 0600, `SECRET_KEY` не в лог/экран (только число символов).
 - Проверка срока сертификата (<7 дней → `--force`), ранняя проверка занятого `443/tcp`, `flock` против параллельного запуска, очистка кэша Go, восстановление cron `acme.sh`.
 - `ls` в контейнере (busybox), ключи read-only, UFW только с IP панели, удаление старых правил Node Port, не более 3/5/10 бэкапов, финал только после слушателей и TLS-проверок.
-- `--reset-firewall` только на чистом сервере. Обновление Node — `NODE_IMAGE` + повторный запуск (дефолт закреплён: `remnawave/node:3.4.4`).
+- `--reset-firewall` только на чистом сервере. Обновление Node — `NODE_IMAGE` + повторный запуск (дефолт закреплён дайджестом: `remnawave/node:3.4.4@sha256:...`).
+- **Снимок перед изменениями:** установщик сохраняет `create_config_backup` — архив управляемых файлов (`NODE_DIR`, `ENV_STORE`, Caddyfile, юниты selfcheck и WARP, sysctl/limits/logrotate, список правил UFW) в `/root/remnanode-backups/remnanode-backup-<дата>.tar.gz` (0600, каталог 0700), хранит последние `BACKUP_KEEP` (по умолчанию 5). Первая установка снимок не создаёт; `--uninstall` архивы не удаляет. Откат: `bash remnanode-setup.sh --restore-backup /root/remnanode-backups/remnanode-backup-<дата>.tar.gz` (сначала `--dry-run` покажет план). Восстановление проверяет имена путей (без ведущего `/`, `..` и `.`), разрешает только управляемые пути и только обычные файлы/каталоги, распаковывает архив во временный каталог и переносит файлы по одному через временный файл. `ufw-rules.txt` — справочный список, его не восстанавливаем: правила UFW при необходимости добавьте вручную. После восстановления установщик выполняет `systemctl daemon-reload`; перезапустите ноду/Caddy. Пути `NODE_DIR`, `ENV_STORE`, `CADDYFILE_PATH` должны совпадать с исходными.
+- **Токены:** по умолчанию `CLOUDFLARE_API_TOKEN` и `REMNAWAVE_API_TOKEN` сохраняются в `ENV_STORE` (0600) для повторного запуска. Флаг `--no-save-token` (или `SAVE_TOKENS=0`) оставляет их только в памяти на время запуска; в итоговом выводе есть напоминание о ротации токенов.
 - Удаление managed-компонентов — `--uninstall` (с подтверждением) или `--uninstall --dry-run` для плана; пакеты Docker/Caddy/acme.sh/ufw и чужие данные не удаляются.
 
 ## Совместимость с Remnawave 3.x
 
-Проверено по публичным исходникам и документации Remnawave (2026). Официальный compose использует `NODE_PORT`/`SECRET_KEY`/`host`/`NET_ADMIN`; установщик добавляет лимиты/логи/сертификаты, образ `remnawave/node:3.4.4` (переопределяется `NODE_IMAGE`, в т.ч. `@sha256:`), опциональный `CUSTOM_CORE_URL` для стороннего Xray-core. `minClientVer: "0.0.0"` для Mihomo, `smux`/`brutal` не нужны. CI: Bash/ShellCheck, JSON5, JS, `installer-funcs`, `env-flags`, `caddy-http`, проверка свежести собранного `remnanode-setup.sh`. После установки — [проверка](#проверка-после-установки) и `selfcheck.sh`.
+Проверено по публичным исходникам и документации Remnawave (2026). Официальный compose использует `NODE_PORT`/`SECRET_KEY`/`host`/`NET_ADMIN`; установщик добавляет лимиты/логи/сертификаты, образ `remnawave/node:3.4.4@sha256:...` (переопределяется `NODE_IMAGE`, в т.ч. тегом или `@sha256:`), опциональный `CUSTOM_CORE_URL` для стороннего Xray-core. `minClientVer: "0.0.0"` для Mihomo, `smux`/`brutal` не нужны. CI: Bash/ShellCheck, JSON5, JS, `installer-funcs`, `env-flags`, `warp`, `reliability`, `caddy-http`, проверка свежести собранного `remnanode-setup.sh`; Dependabot обновляет Actions, отдельная задача сверяет пины Go/Caddy с upstream. После установки — [проверка](#проверка-после-установки) и `selfcheck.sh`.
 
 Источники: [Node](https://docs.rw/install/remnawave-node), [Config Profiles](https://docs.rw/learn-en/config-profiles), [Hosts](https://docs.rw/learn-en/hosts/), [XRAY_JSON](https://docs.rw/learn/xray-json-advanced), [образы Node](https://github.com/remnawave/node/pkgs/container/node), [caddy-l4 v0.1.2](https://github.com/mholt/caddy-l4/blob/v0.1.2/go.mod), [Go SHA256](https://go.dev/dl/), [Caddy v2.11.7](https://github.com/caddyserver/caddy/releases/tag/v2.11.7), [caddy-l4 + Caddy v2.11.7](https://github.com/mholt/caddy-l4/commit/77044b47bccf03b57610bb303851ab31259779bd)
 

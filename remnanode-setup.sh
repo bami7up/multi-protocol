@@ -18,6 +18,7 @@ BUILD_ESSENTIAL_ADDED=0
 ASSUME_YES="${ASSUME_YES:-0}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 UNINSTALL=0
+RESTORE_BACKUP=""
 DRY_RUN="${DRY_RUN:-0}"
 # Интерактивное изменение настроек уже установленной ноды без переустановки.
 RECONFIGURE="${RECONFIGURE:-0}"
@@ -49,6 +50,9 @@ ENV_STORE_LOADED=0
 REMNAWAVE_PANEL_URL="${REMNAWAVE_PANEL_URL:-}"
 REMNAWAVE_API_TOKEN="${REMNAWAVE_API_TOKEN:-}"
 REMNAWAVE_AUTO_SETUP="${REMNAWAVE_AUTO_SETUP:-n}"
+# 1 — сохранять CLOUDFLARE_API_TOKEN и REMNAWAVE_API_TOKEN в ENV_STORE (0600);
+# 0 (--no-save-token) — держать их только в памяти на время запуска.
+SAVE_TOKENS="${SAVE_TOKENS:-1}"
 PANEL_CURL_CFG=""
 # Префикс ручных поддоменов (<prefix>1/<prefix>3) и имён объектов в панели.
 # Дефолт нужен и в Cloudflare-режиме: раньше при чистой установке PREFIX был
@@ -59,7 +63,14 @@ XRAY_TEMPLATE_CHOICE="${XRAY_TEMPLATE_CHOICE:-standard}"
 NODE_DIR="${NODE_DIR:-/opt/remnanode}"
 CERT_DIR="${CERT_DIR:-/etc/remna-certs}"
 ENV_STORE="${ENV_STORE:-/root/remnanode.env}"
-NODE_IMAGE="${NODE_IMAGE:-remnawave/node:3.4.4}"
+# Снимок управляемых файлов перед изменениями (ручной откат): архив 0600,
+# хранятся последние BACKUP_KEEP. Каталог создаётся, только если есть что копировать.
+BACKUP_DIR="${BACKUP_DIR:-/root/remnanode-backups}"
+BACKUP_KEEP="${BACKUP_KEEP:-5}"
+# Образ ноды закреплён тегом и дайджестом: тег в реестре можно перезаписать,
+# дайджест — нет. Дайджест — index multi-arch (amd64/arm64) remnawave/node:3.4.4.
+NODE_IMAGE_DEFAULT="remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70"
+NODE_IMAGE="${NODE_IMAGE:-$NODE_IMAGE_DEFAULT}"
 # Кастомный Xray-core для Remnawave Node (CUSTOM_CORE_URL). Пусто — штатный
 # Xray из образа. "uwuray" — предустановленный URL UwURay под архитектуру;
 # иначе полный https:// URL на бинарник. Мutable "latest" удобен, но не
@@ -200,6 +211,18 @@ REALITY_MIN_CLIENT_VER="${REALITY_MIN_CLIENT_VER:-0.0.0}"
 # (127.0.0.1:$SELF_STEAL_TLS_PORT); иначе host:port. Внешний target остаётся
 # дефолтом, пока local self-steal не подтверждён тестом (Xray-core #5923).
 XHTTP_TARGET="${XHTTP_TARGET:-www.gstatic.com:443}"
+# Selfcheck: установщик кладёт копию selfcheck.sh в /usr/local/bin и ставит
+# ежедневный systemd-таймер remnanode-selfcheck.timer. При ошибках и
+# предупреждениях selfcheck шлёт уведомление, если заданы Telegram- или
+# webhook-переменные (сохраняются в env-файле, 0600).
+SELFCHECK_RAW_URL="${SELFCHECK_RAW_URL:-https://raw.githubusercontent.com/bami7up/multi-protocol/main/selfcheck.sh}"
+SELFCHECK_BIN="/usr/local/bin/remnanode-selfcheck"
+SELFCHECK_SERVICE_NAME="remnanode-selfcheck"
+SELFCHECK_TIMER="${SELFCHECK_TIMER:-y}"
+SELFCHECK_ON_CALENDAR="${SELFCHECK_ON_CALENDAR:-*-*-* 06:15:00}"
+SELFCHECK_WEBHOOK_URL="${SELFCHECK_WEBHOOK_URL:-}"
+SELFCHECK_TELEGRAM_BOT_TOKEN="${SELFCHECK_TELEGRAM_BOT_TOKEN:-}"
+SELFCHECK_TELEGRAM_CHAT_ID="${SELFCHECK_TELEGRAM_CHAT_ID:-}"
 # ACME: auto — DNS-01 при наличии Cloudflare-токена, иначе HTTP-01; dns —
 # только DNS-01 (не останавливает Caddy и не рвёт 443/tcp); http — только
 # HTTP-01 (короткий простой 443/tcp на время challenge).
@@ -231,7 +254,9 @@ remnanode-setup.sh — установка ноды Remnawave (VLESS + Hysteria2 
   --keep-build-tools    не удалять Go, xcaddy, build-essential и кэши сборки после Caddy
                         (по умолчанию удаляются; нужно, только если Caddy будет пересобираться)
   --ssh-port N          явно указать SSH-порт для правила ufw
-  --node-image REF      образ ноды (по умолчанию remnawave/node:3.4.4)
+  --node-image REF      образ ноды (по умолчанию remnawave/node:3.4.4@sha256:...)
+  --no-save-token       не записывать CLOUDFLARE_API_TOKEN и REMNAWAVE_API_TOKEN
+                        в env-файл (они останутся только в памяти на время запуска)
   --custom-core-url URL кастомный Xray-core для ноды (CUSTOM_CORE_URL);
                         uwuray — предустановленный UwURay, либо https:// URL бинарника
   --node-tag TAG        уникальный тег балансировки ноды (A-Z0-9_:, до 32 символов)
@@ -262,7 +287,10 @@ remnanode-setup.sh — установка ноды Remnawave (VLESS + Hysteria2 
                         сертификаты, UFW-правила, env-файл); пакеты остаются
   --reconfigure         интерактивно изменить настройки уже установленной ноды
                         (тема фасада, XHTTP/CDN, WARP, minClientVer, ACME method)
-  --dry-run             показать, что удалит --uninstall, без изменений
+  --restore-backup FILE восстановить конфигурацию из снимка create_config_backup
+                        (проверяет пути и типы файлов; список UFW не применяется)
+  --dry-run             показать, что удалит --uninstall или восстановит --restore-backup,
+                        без изменений
   --version             показать версию/ревизию
   -y | --yes            авто-подтверждение всех «y/n» вопросов
   --non-interactive     не задавать вопросы: все значения из env/дефолтов
@@ -285,7 +313,9 @@ remnanode-setup.sh — установка ноды Remnawave (VLESS + Hysteria2 
   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ZONE,
   REMNAWAVE_PANEL_URL, REMNAWAVE_API_TOKEN, REMNAWAVE_AUTO_SETUP,
   QUICK_SETUP, SERVER_IP, NODE_DIR, CERT_DIR, ENV_STORE, KEEP_BUILD_TOOLS,
-  XRAY_LOG_DIR
+  SAVE_TOKENS, BACKUP_DIR, BACKUP_KEEP, XRAY_LOG_DIR,
+  SELFCHECK_WEBHOOK_URL, SELFCHECK_TELEGRAM_BOT_TOKEN, SELFCHECK_TELEGRAM_CHAT_ID,
+  SELFCHECK_TIMER, SELFCHECK_ON_CALENDAR
 
 Логические переменные (ENABLE_XHTTP, ENABLE_CDN, ENABLE_WARP, REMNAWAVE_AUTO_SETUP, QUICK_SETUP, KEEP_BUILD_TOOLS) понимают
 y/yes/1/true/on и n/no/0/false/off в любом регистре; пустое значение означает ответ по умолчанию.
@@ -380,6 +410,25 @@ prune_matching_files() {
   for ((i = keep; i < ${#files[@]}; i++)); do
     rm -f -- "${files[$i]}"
   done
+}
+
+# Атомарная запись управляемого файла: содержимое из stdin пишется во временный
+# файл в том же каталоге и переименовывается поверх цели. Прерывание посреди
+# записи (OOM, Ctrl+C, сбой питания) не оставит обрезанный Caddyfile, env или
+# docker-compose: старый файл остаётся целым до самого mv.
+# Использование: write_atomic <путь> <права> <<EOF ... EOF
+write_atomic() {
+  local path="$1" mode="${2:-644}" dir tmp
+  dir="$(dirname "$path")"
+  mkdir -p "$dir" || return 1
+  tmp="$(mktemp "$dir/.$(basename "$path").tmp.XXXXXX")" || return 1
+  if cat > "$tmp"; then
+    chmod "$mode" "$tmp" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
+    mv -f -- "$tmp" "$path" || { rm -f -- "$tmp"; return 1; }
+  else
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
 remove_managed_ufw_rules() {
@@ -713,7 +762,7 @@ normalize_node_image() {
   local img="${1:-}"
   img="$(printf '%s' "$img" | tr -d '[:space:]')"
   if [[ -z "$img" ]]; then
-    printf 'remnawave/node:3.4.4'
+    printf 'remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70'
   elif [[ "$img" != */* ]]; then
     if [[ "$img" == @sha256:* ]]; then
       printf 'remnawave/node%s' "$img"
@@ -1007,6 +1056,9 @@ on_err() {
   printf '\n %s✖ НЕПРЕДВИДЕННЫЙ СБОЙ%s код=%s строка=%s\n   %s%s%s\n' \
     "$C_RED$C_B" "${C_RST:-}" "$ec" "$line" "${C_DIM:-}${C_GRY:-}" "$cmd" "${C_RST:-}" >&2
   printf '   Полный лог: %s\n' "$LOG_FILE" >&2
+  if [[ -n "${LAST_BACKUP_ARCHIVE:-}" && -f "$LAST_BACKUP_ARCHIVE" ]]; then
+    printf '   Снимок конфигурации до изменений: %s\n' "$LAST_BACKUP_ARCHIVE" >&2
+  fi
   exit "$ec"
 }
 
@@ -1048,6 +1100,212 @@ on_exit() {
     fi
   fi
   exit "$ec"
+}
+
+# Снимок управляемых файлов перед изменениями: архив 0600 в BACKUP_DIR, хранятся
+# последние BACKUP_KEEP. Даёт ручной откат, если установка прервалась на середине.
+# Ошибка снимка не останавливает установку — только предупреждение.
+managed_config_paths() {
+  printf '%s\n' \
+    "$NODE_DIR" "$ENV_STORE" "$CADDYFILE_PATH" \
+    "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.service" \
+    "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.timer" \
+    "$WARP_CONF" "$WARP_RP_FILTER_FILE" \
+    /etc/systemd/system/remnawave-warp-watchdog.service \
+    /etc/systemd/system/remnawave-warp-watchdog.timer \
+    /etc/logrotate.d/remnanode-xray \
+    /etc/sysctl.d/99-remnanode.conf \
+    /etc/modules-load.d/bbr.conf \
+    /etc/security/limits.d/99-remnanode.conf
+}
+
+create_config_backup() {
+  local stamp archive tmp stage rel
+  local -a candidates=() present=() rels=()
+  if (( DRY_RUN )); then return 0; fi
+  [[ -n "${BACKUP_DIR:-}" && "${BACKUP_DIR}" == /* ]] || return 0
+  mapfile -t candidates < <(managed_config_paths)
+  for rel in "${candidates[@]}"; do
+    [[ -n "$rel" && -e "$rel" ]] || continue
+    present+=("$rel")
+  done
+  (( ${#present[@]} > 0 )) || return 0
+  if ! mkdir -p "$BACKUP_DIR"; then
+    warn "Не удалось создать $BACKUP_DIR — снимок конфигурации не сделан."
+    return 1
+  fi
+  chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  archive="$BACKUP_DIR/remnanode-backup-$stamp.tar.gz"
+  stage="$(mktemp -d)" || return 1
+  tmp="$BACKUP_DIR/.remnanode-backup-$stamp.tmp.$$"
+  : > "$stage/ufw-rules.txt"
+  if have ufw; then
+    ufw status numbered > "$stage/ufw-rules.txt" 2>/dev/null || true
+  fi
+  for rel in "${present[@]}"; do rels+=("${rel#/}"); done
+  if ! ( umask 077; tar -czf "$tmp" -C "$stage" ufw-rules.txt -C / "${rels[@]}" ) 2>/dev/null; then
+    rm -rf -- "$stage" "$tmp"
+    warn "Не удалось создать снимок конфигурации — продолжаю без него."
+    return 1
+  fi
+  rm -rf -- "$stage"
+  chmod 600 "$tmp" 2>/dev/null || true
+  if ! mv -f -- "$tmp" "$archive"; then
+    rm -f -- "$tmp"
+    warn "Не удалось сохранить снимок конфигурации — продолжаю без него."
+    return 1
+  fi
+  LAST_BACKUP_ARCHIVE="$archive"
+  prune_matching_files "$BACKUP_DIR" 'remnanode-backup-*.tar.gz' "${BACKUP_KEEP:-5}"
+  note "Снимок конфигурации: $archive (хранятся последние ${BACKUP_KEEP:-5})."
+}
+
+# Безопасное восстановление из снимка create_config_backup.
+# Архив не распаковывается в /: сначала проверяются имена (без ведущего /, без
+# .. и .), типы (только обычные файлы и каталоги) и состав (только управляемые
+# пути и ufw-rules.txt). Затем архив распаковывается в приватный временный
+# каталог, а файлы переносятся на место через временный файл рядом с целью.
+# ufw-rules.txt — справочный список, его не восстанавливаем.
+_restore_backup_safe_rel() {
+  local rel="$1" part
+  local -a parts=()
+  [[ -n "$rel" && "$rel" != /* && "$rel" != *$'\n'* ]] || return 1
+  local IFS='/'
+  read -r -a parts <<< "$rel"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" && "$part" != "." && "$part" != ".." ]] || return 1
+  done
+}
+
+_restore_backup_allowed() {
+  local rel="$1" is_dir="$2" p prel node_rel
+  if [[ "$is_dir" == 0 && "$rel" == "ufw-rules.txt" ]]; then return 0; fi
+  node_rel="${NODE_DIR:-}"
+  node_rel="${node_rel%/}"
+  node_rel="${node_rel#/}"
+  # NODE_DIR из env не должен быть системным каталогом вроде /etc или /root:
+  # иначе префикс NODE_DIR открыл бы восстановление чужих файлов.
+  if [[ "$node_rel" == */* && "/$node_rel/" != *"/../"* && "/$node_rel/" != *"/./"* ]]; then
+    if [[ "$rel" == "$node_rel" || "$rel" == "$node_rel/"* ]]; then return 0; fi
+  fi
+  while IFS= read -r p; do
+    [[ -n "$p" && "$p" != "$NODE_DIR" && "$p" == /* ]] || continue
+    prel="${p#/}"
+    [[ -n "$prel" ]] || continue
+    if [[ "$is_dir" == 0 && "$rel" == "$prel" ]]; then return 0; fi
+    if [[ "$is_dir" == 1 && "$prel" == "$rel/"* ]]; then return 0; fi
+  done < <(managed_config_paths)
+  return 1
+}
+
+_restore_config_backup_into() {
+  local archive="$1" stage="$2" listing types line rel name dest tmp is_dir
+  local -a files=() restore_files=()
+  # Список и типы проверяем до распаковки: tar не должен писать даже во временный
+  # каталог, пока в архиве есть ссылки, устройства или пути вне управляемых.
+  if ! listing="$(tar -tzf "$archive" 2>/dev/null)"; then
+    warn "Не удалось прочитать архив снимка: $archive"
+    return 1
+  fi
+  if ! types="$(tar -tvzf "$archive" 2>/dev/null)"; then
+    warn "Не удалось прочитать архив снимка: $archive"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    case "${line:0:1}" in
+      -|d) ;;
+      *) warn "Снимок содержит ссылку, устройство или спецфайл — восстановление отменено."; return 1 ;;
+    esac
+  done <<< "$types"
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    is_dir=0
+    rel="$name"
+    if [[ "$rel" == */ ]]; then is_dir=1; rel="${rel%/}"; fi
+    if ! _restore_backup_safe_rel "$rel" || ! _restore_backup_allowed "$rel" "$is_dir"; then
+      warn "Снимок содержит недопустимый путь: $name"
+      return 1
+    fi
+  done <<< "$listing"
+  if ! tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions 2>/dev/null; then
+    warn "Не удалось распаковать снимок во временный каталог."
+    return 1
+  fi
+  if [[ -n "$(find "$stage" ! -type f ! -type d -print -quit)" ]]; then
+    warn "Снимок содержит ссылки или устройства — восстановление отменено."
+    return 1
+  fi
+  mapfile -t files < <(find "$stage" -type f | LC_ALL=C sort)
+  for name in "${files[@]}"; do
+    rel="${name#"$stage"/}"
+    [[ "$rel" == "ufw-rules.txt" ]] && continue
+    if ! _restore_backup_allowed "$rel" 0; then
+      warn "Снимок содержит недопустимый файл: $rel"
+      return 1
+    fi
+    restore_files+=("$name")
+  done
+  (( ${#restore_files[@]} )) || {
+    warn "В снимке нет файлов конфигурации для восстановления."
+    return 1
+  }
+  note "Восстановление из снимка: $archive"
+  if [[ -f "$stage/ufw-rules.txt" ]]; then
+    warn "Правила UFW автоматически не восстанавливаются. Список из снимка:"
+    sed 's/^/   /' "$stage/ufw-rules.txt" || true
+  fi
+  for name in "${restore_files[@]}"; do
+    rel="${name#"$stage"/}"
+    dest="/$rel"
+    if (( DRY_RUN )); then
+      printf '   [dry-run] восстановить %s\n' "$dest"
+      continue
+    fi
+    if ! mkdir -p -- "$(dirname -- "$dest")"; then
+      warn "Не удалось создать каталог для $dest."
+      return 1
+    fi
+    tmp="$(dirname -- "$dest")/.$(basename -- "$dest").restore.$$"
+    if ! cp -- "$name" "$tmp"; then
+      rm -f -- "$tmp"
+      warn "Не удалось записать $dest."
+      return 1
+    fi
+    chmod --reference="$name" -- "$tmp" 2>/dev/null || chmod 600 -- "$tmp"
+    chmod u-s,g-s -- "$tmp" 2>/dev/null || true
+    if ! mv -f -- "$tmp" "$dest"; then
+      rm -f -- "$tmp"
+      warn "Не удалось сохранить $dest."
+      return 1
+    fi
+    note "Восстановлен: $dest"
+  done
+  if (( ! DRY_RUN )) && have systemctl; then
+    systemctl daemon-reload >/dev/null 2>&1 || warn "Не удалось выполнить systemctl daemon-reload."
+  fi
+  if (( DRY_RUN )); then
+    note "Dry-run: изменения не внесены."
+  else
+    note "Готово. Перезапустите remnanode/Caddy при необходимости и проверьте selfcheck.sh."
+  fi
+}
+
+restore_config_backup() {
+  local archive="${1:-}" stage rc=0
+  if [[ -z "$archive" ]]; then
+    warn "Не указан архив снимка."
+    return 1
+  fi
+  if [[ ! -f "$archive" || -L "$archive" || ! -r "$archive" ]]; then
+    warn "Архив снимка не найден, не читается или является ссылкой: $archive"
+    return 1
+  fi
+  stage="$(mktemp -d)" || { warn "Не удалось создать временный каталог для снимка."; return 1; }
+  _restore_config_backup_into "$archive" "$stage" || rc=$?
+  rm -rf -- "$stage"
+  return "$rc"
 }
 
 resolve_server_ip() {
@@ -1284,7 +1542,7 @@ note "Панель управляет нодами, пользователями
 }
 
 write_env_store() {
-( umask 077
+  # Атомарная запись: прерывание не оставит обрезанный env-файл с токенами.
   {
     printf 'export SERVER_IP=%q\n' "$SERVER_IP"
     printf 'export BASE_DOMAIN=%q\n' "$BASE_DOMAIN"
@@ -1330,7 +1588,7 @@ write_env_store() {
     printf 'export PANEL_IP=%q\n' "${PANEL_IP:-}"
     printf 'export NODE_API_PORT=%q\n' "${NODE_API_PORT:-2222}"
     # Образ тоже сохраняем: иначе повторный запуск без --node-image вернёт latest.
-    printf 'export NODE_IMAGE=%q\n' "${NODE_IMAGE:-remnawave/node:3.4.4}"
+    printf 'export NODE_IMAGE=%q\n' "${NODE_IMAGE:-$NODE_IMAGE_DEFAULT}"
     if [[ -n "${CUSTOM_CORE_URL:-}" ]]; then
       printf 'export CUSTOM_CORE_URL=%q\n' "$CUSTOM_CORE_URL"
     fi
@@ -1343,7 +1601,7 @@ write_env_store() {
     printf 'export XRAY_TEMPLATE_CHOICE=%q\n' "${XRAY_TEMPLATE_CHOICE:-standard}"
     printf 'export CF_MODE=%s\n' "$(bool_yn "${CF_MODE:-0}")"
     printf 'export QUICK_SETUP=%s\n' "$(bool_yn "${QUICK_SETUP:-0}")"
-    if [[ -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+    if [[ -n "${CLOUDFLARE_API_TOKEN:-}" && "${SAVE_TOKENS:-1}" != 0 ]]; then
       printf 'export CLOUDFLARE_API_TOKEN=%q\n' "$CLOUDFLARE_API_TOKEN"
     fi
     if [[ -n "${CLOUDFLARE_ZONE:-}" ]]; then
@@ -1353,14 +1611,24 @@ write_env_store() {
     if [[ -n "${REMNAWAVE_PANEL_URL:-}" ]]; then
       printf 'export REMNAWAVE_PANEL_URL=%q\n' "$REMNAWAVE_PANEL_URL"
     fi
-    if [[ -n "${REMNAWAVE_API_TOKEN:-}" ]]; then
+    if [[ -n "${REMNAWAVE_API_TOKEN:-}" && "${SAVE_TOKENS:-1}" != 0 ]]; then
       printf 'export REMNAWAVE_API_TOKEN=%q\n' "$REMNAWAVE_API_TOKEN"
     fi
-  } > "$ENV_STORE"
-)
-# Redirection не меняет права уже существующего файла: если ENV_STORE когда-то
-# создан с 0644, токены остались бы читаемыми. Приводим к 0600 явно.
-chmod 600 "$ENV_STORE"
+    # Уведомления selfcheck: хранятся в том же файле 0600, чтобы таймер
+    # отправлял алерты без ручной настройки окружения systemd.
+    if [[ -n "${SELFCHECK_WEBHOOK_URL:-}" ]]; then
+      printf 'export SELFCHECK_WEBHOOK_URL=%q\n' "$SELFCHECK_WEBHOOK_URL"
+    fi
+    if [[ -n "${SELFCHECK_TELEGRAM_BOT_TOKEN:-}" ]]; then
+      printf 'export SELFCHECK_TELEGRAM_BOT_TOKEN=%q\n' "$SELFCHECK_TELEGRAM_BOT_TOKEN"
+    fi
+    if [[ -n "${SELFCHECK_TELEGRAM_CHAT_ID:-}" ]]; then
+      printf 'export SELFCHECK_TELEGRAM_CHAT_ID=%q\n' "$SELFCHECK_TELEGRAM_CHAT_ID"
+    fi
+  } | write_atomic "$ENV_STORE" 600
+  # Страховка: права уже существующего файла приводятся к 0600 явно (например,
+  # если файл раньше был создан с 0644 или его поправили руками).
+  chmod 600 "$ENV_STORE"
 }
 
 # --- Cloudflare DNS ---
@@ -3356,8 +3624,7 @@ warp_render_conf() {
   endpoint="$(warp_random_endpoint)"
 
   mkdir -p "$(dirname "$dst")"
-  ( umask 077
-    {
+  {
       printf '[Interface]\n'
       printf 'PrivateKey = %s\n' "$private_key"
       printf 'Address = %s\n' "$addr4"
@@ -3381,10 +3648,7 @@ warp_render_conf() {
       printf 'AllowedIPs = 0.0.0.0/0\n'
       printf 'Endpoint = %s\n' "$endpoint"
       printf 'PersistentKeepalive = 15\n'
-    } > "$dst"
-  ) || return 1
-  chmod 600 "$dst"
-  return 0
+  } | write_atomic "$dst" 600
 }
 
 # rp_filter: туннель асимметричен by design. Помеченные пакеты уходят через
@@ -3407,8 +3671,7 @@ warp_relax_rp_filter() {
     for scope in "${touched[@]}"; do
       printf 'net.ipv4.conf.%s.rp_filter = 2\n' "$scope"
     done
-  } > "$WARP_RP_FILTER_FILE"
-  chmod 644 "$WARP_RP_FILTER_FILE"
+  } | write_atomic "$WARP_RP_FILTER_FILE" 644 || return 1
   ok "rp_filter понижен strict → loose (${touched[*]:-нет}) и закреплён в $WARP_RP_FILTER_FILE"
 }
 
@@ -3454,8 +3717,7 @@ warp_write_watchdog() {
     printf 'STATE_FILE=%q\n' "$WARP_STATE_DIR/watchdog.state"
     printf 'SUBNETS=%q\n' "$WARP_ENDPOINT_SUBNETS"
     printf 'PORTS=%q\n' "$WARP_ENDPOINT_PORTS"
-  } > "$WARP_DIR/watchdog.sh"
-  cat >> "$WARP_DIR/watchdog.sh" <<'WARPWDEOF'
+    cat <<'WARPWDEOF'
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Туннель остановлен оператором — молчим, это не сбой.
@@ -3519,9 +3781,9 @@ systemctl restart "wg-quick@${IFACE}"
 printf '%s %s\n' "$(( fails + 1 ))" "$now" > "$STATE_FILE"
 echo "WARP watchdog: связи нет (хэндшейк ${age}s, ping $ping_ok). Endpoint → ${endpoint}"
 WARPWDEOF
-  chmod 700 "$WARP_DIR/watchdog.sh"
+  } | write_atomic "$WARP_DIR/watchdog.sh" 700 || return 1
 
-  cat > /etc/systemd/system/remnawave-warp-watchdog.service <<EOF
+  write_atomic /etc/systemd/system/remnawave-warp-watchdog.service 644 <<EOF
 [Unit]
 Description=multi-protocol: WARP tunnel watchdog
 After=wg-quick@${WARP_IFACE}.service
@@ -3530,7 +3792,7 @@ After=wg-quick@${WARP_IFACE}.service
 Type=oneshot
 ExecStart=$WARP_DIR/watchdog.sh
 EOF
-  cat > /etc/systemd/system/remnawave-warp-watchdog.timer <<'EOF'
+  write_atomic /etc/systemd/system/remnawave-warp-watchdog.timer 644 <<'EOF'
 [Unit]
 Description=multi-protocol: проверка WARP каждые 3 минуты
 
@@ -3541,8 +3803,6 @@ OnUnitActiveSec=3min
 [Install]
 WantedBy=timers.target
 EOF
-  chmod 644 /etc/systemd/system/remnawave-warp-watchdog.service \
-             /etc/systemd/system/remnawave-warp-watchdog.timer
   systemctl daemon-reload
   systemctl enable --now remnawave-warp-watchdog.timer >/dev/null 2>&1 \
     || warn "Не удалось включить таймер remnawave-warp-watchdog.timer."
@@ -3566,8 +3826,7 @@ warp_write_cli() {
     printf 'RP_FLAG_FILE=%q\n' "$WARP_RP_FILTER_FILE"
     printf 'SUBNETS=%q\n' "$WARP_ENDPOINT_SUBNETS"
     printf 'PORTS=%q\n' "$WARP_ENDPOINT_PORTS"
-  } > /usr/local/bin/remnawave-warp
-  cat >> /usr/local/bin/remnawave-warp <<'WARPCLIEOF'
+    cat <<'WARPCLIEOF'
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
     echo "remnawave-warp: нужны права root (sudo remnawave-warp $*)"
     exit 1
@@ -3696,7 +3955,7 @@ case "${1:-status}" in
     *)         echo "Использование: remnawave-warp {status|start|stop|restart|rotate|log|uninstall}"; exit 1 ;;
 esac
 WARPCLIEOF
-  chmod 755 /usr/local/bin/remnawave-warp
+  } | write_atomic /usr/local/bin/remnawave-warp 755 || return 1
   ok "CLI установлен: remnawave-warp (status | rotate | log | uninstall)"
 }
 
@@ -4030,11 +4289,15 @@ cdn_routes_block() {
 render_caddyfile() {
   # Генерирует Caddyfile в $CADDYFILE_PATH. Вынесено из main, чтобы
   # интеграционный тест вызывал функцию, а не извлекал heredoc sed/awk.
-# Маршрут XHTTP вырезается целиком, когда XHTTP выключен: иначе Caddy уводил бы
-# SNI XHTTP в 127.0.0.1:10444, где после отключения inbound'а никто не слушает.
-XHTTP_L4_BLOCK="$(xhttp_l4_block)"
-CDN_L4_BLOCK="$(cdn_l4_block)"
-cat > "$CADDYFILE_PATH" <<EOF
+  # Сборка идёт в write_atomic (временный файл + mv): прерывание посреди
+  # генерации не оставит недописанный Caddyfile.
+  mkdir -p "$(dirname "$CADDYFILE_PATH")" || return 1
+  # Маршрут XHTTP вырезается целиком, когда XHTTP выключен: иначе Caddy уводил бы
+  # SNI XHTTP в 127.0.0.1:10444, где после отключения inbound'а никто не слушает.
+  XHTTP_L4_BLOCK="$(xhttp_l4_block)"
+  CDN_L4_BLOCK="$(cdn_l4_block)"
+  {
+    cat <<EOF
 {
   admin off
   auto_https disable_redirects
@@ -4084,7 +4347,7 @@ if (( ENABLE_XHTTP )) && is_xhttp_target_local && [[ "$XHTTP_SNI" != "$SELF_STEA
   # внутренний сертификат (`tls internal`): REALITY-клиент не проверяет цепочку
   # target, ему важен только согласованный TLS-handshake. Отдельный блок нужен,
   # потому что сертификат self-steal домена не подходит для чужого SNI.
-  cat >> "$CADDYFILE_PATH" <<EOF
+  cat <<EOF
 
 https://$XHTTP_SNI:$SELF_STEAL_TLS_PORT {
   bind 127.0.0.1
@@ -4110,7 +4373,7 @@ if (( ENABLE_CDN )); then
   # всё остальное — тот же фасад, что и на self-steal сайте. Сторонний сканер
   # по CDN-хосту видит обычный веб-сайт. Xray при этом не смотрит наружу.
   CDN_ROUTES_BLOCK="$(cdn_routes_block)"
-  cat >> "$CADDYFILE_PATH" <<EOF
+  cat <<EOF
 
 https://$CDN_HOST:$CDN_TLS_PORT {
   bind 127.0.0.1
@@ -4130,7 +4393,8 @@ $CDN_ROUTES_BLOCK
   file_server
 }
 EOF
-fi
+  fi
+  } | write_atomic "$CADDYFILE_PATH" 644
 }
 
 # --- acme.sh и сертификаты ---
@@ -4261,6 +4525,117 @@ issue_cert_selected() {
 }
 
 
+# --- Периодический selfcheck: копия скрипта и systemd-таймер ---
+
+selfcheck_calendar_valid() {
+  local c="${1:-}"
+  [[ -n "$c" && ${#c} -le 64 && "$c" =~ ^[0-9A-Za-z*:,./\ -]+$ ]]
+}
+
+# Ставит копию selfcheck.sh в /usr/local/bin/remnanode-selfcheck и ежедневный
+# таймер remnanode-selfcheck.timer. Скрипт сам читает ENV_STORE (там же токены
+# уведомлений), поэтому таймеру не нужно окружение systemd, кроме пути к файлу.
+selfcheck_install_timer() {
+  local enabled src tmp="" dst="$SELFCHECK_BIN" calendar store
+  enabled="$(parse_bool "${SELFCHECK_TIMER:-y}" 1)"
+  if (( ! enabled )); then
+    if [[ -d /run/systemd/system ]] && have systemctl; then
+      selfcheck_remove_timer
+    fi
+    note "Таймер selfcheck отключён (SELFCHECK_TIMER=n)."
+    return 0
+  fi
+  if [[ ! -d /run/systemd/system ]] || ! have systemctl; then
+    warn "systemd недоступен — таймер selfcheck не установлен (selfcheck.sh можно запускать вручную)."
+    return 0
+  fi
+
+  if [[ -r "$SCRIPT_DIR/selfcheck.sh" ]]; then
+    src="$SCRIPT_DIR/selfcheck.sh"
+  else
+    tmp="$(mktemp)" || return 1
+    if ! retry 3 5 curl -fsSL "$SELFCHECK_RAW_URL" -o "$tmp"; then
+      rm -f -- "$tmp"
+      warn "Не удалось скачать selfcheck.sh ($SELFCHECK_RAW_URL) — таймер не установлен."
+      return 0
+    fi
+    src="$tmp"
+  fi
+  if ! bash -n "$src"; then
+    [[ -n "$tmp" ]] && rm -f -- "$tmp"
+    warn "selfcheck.sh не прошёл проверку синтаксиса — таймер не установлен."
+    return 0
+  fi
+  if ! write_atomic "$dst" 755 < "$src"; then
+    [[ -n "$tmp" ]] && rm -f -- "$tmp"
+    warn "Не удалось установить $dst — таймер selfcheck не установлен."
+    return 0
+  fi
+  [[ -n "$tmp" ]] && rm -f -- "$tmp"
+
+  calendar="${SELFCHECK_ON_CALENDAR:-}"
+  if ! selfcheck_calendar_valid "$calendar"; then
+    warn "SELFCHECK_ON_CALENDAR='$calendar' не похож на расписание systemd — использую '*-*-* 06:15:00'."
+    calendar='*-*-* 06:15:00'
+  fi
+  # Путь к env-файлу попадает в unit: кавычка или перевод строки сломали бы
+  # systemd-юнит, поэтому экзотическое значение заменяется на путь по умолчанию.
+  store="$ENV_STORE"
+  [[ -n "$store" && "$store" != *'"'* && "$store" != *$'\n'* && "$store" == /* ]] \
+    || store=/root/remnanode.env
+
+  if ! write_atomic "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.service" 644 <<EOF
+[Unit]
+Description=Remnawave node self-check (multi-protocol)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment="ENV_STORE=$store"
+ExecStart="$dst" --quiet
+EOF
+  then
+    warn "Не удалось записать ${SELFCHECK_SERVICE_NAME}.service — таймер не установлен."
+    return 0
+  fi
+  if ! write_atomic "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.timer" 644 <<EOF
+[Unit]
+Description=Daily Remnawave node self-check (multi-protocol)
+
+[Timer]
+OnCalendar=$calendar
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  then
+    rm -f -- "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.service"
+    warn "Не удалось записать ${SELFCHECK_SERVICE_NAME}.timer — таймер не установлен."
+    return 0
+  fi
+  systemctl daemon-reload >/dev/null 2>&1 \
+    || warn "systemctl daemon-reload завершился с ошибкой."
+  systemctl enable --now "${SELFCHECK_SERVICE_NAME}.timer" >/dev/null 2>&1 \
+    || warn "Не удалось включить ${SELFCHECK_SERVICE_NAME}.timer."
+  ok "Таймер самопроверки установлен: ${SELFCHECK_SERVICE_NAME}.timer ($calendar; лог: journalctl -u ${SELFCHECK_SERVICE_NAME})"
+  if [[ -n "${SELFCHECK_WEBHOOK_URL:-}${SELFCHECK_TELEGRAM_BOT_TOKEN:-}" ]]; then
+    ok "Уведомления selfcheck настроены (проверка: $dst --notify-test)"
+  else
+    note "Уведомления selfcheck не настроены: задайте SELFCHECK_WEBHOOK_URL или SELFCHECK_TELEGRAM_BOT_TOKEN + SELFCHECK_TELEGRAM_CHAT_ID в $store и перезапустите установщик."
+  fi
+}
+
+selfcheck_remove_timer() {
+  systemctl disable --now "${SELFCHECK_SERVICE_NAME}.timer" >/dev/null 2>&1 || true
+  rm -f -- "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.service" \
+            "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.timer" \
+            "$SELFCHECK_BIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
 # --- --uninstall/--dry-run ---
 remove_ufw_comment_rules() {
   local comment="$1" rule_no
@@ -4337,6 +4712,16 @@ uninstall_node() {
       note "[dry-run] снять WARP: wg-quick@$WARP_IFACE, watchdog, ip rule fwmark $WARP_FWMARK, $WARP_CONF"
     else
       warp_disable || warn "Не удалось полностью удалить WARP — проверьте ip rule и ip link."
+    fi
+  fi
+
+  if [[ -f /etc/systemd/system/${SELFCHECK_SERVICE_NAME}.service \
+      || -f /etc/systemd/system/${SELFCHECK_SERVICE_NAME}.timer \
+      || -f "$SELFCHECK_BIN" ]]; then
+    if (( DRY_RUN )); then
+      note "[dry-run] снять таймер selfcheck: ${SELFCHECK_SERVICE_NAME}.timer, $SELFCHECK_BIN"
+    else
+      selfcheck_remove_timer
     fi
   fi
 
@@ -4788,11 +5173,16 @@ while [[ $# -gt 0 ]]; do
     --api-token)
       echo "Флаг --api-token удалён: токен виден в ps и истории. Задайте REMNAWAVE_API_TOKEN в окружении." >&2
       exit 2 ;;
+    --no-save-token) SAVE_TOKENS=0 ;;
     --cloudflare)    CF_MODE_SETTING=1 ;;
     --no-cloudflare) CF_MODE_SETTING=0 ;;
     --quick)         QUICK_SETUP_SETTING=1 ;;
     --advanced)      QUICK_SETUP_SETTING=0 ;;
     --uninstall)     UNINSTALL=1 ;;
+    --restore-backup)
+      RESTORE_BACKUP="${2:-}"
+      [[ -n "$RESTORE_BACKUP" ]] || { echo "--restore-backup требует путь к архиву снимка" >&2; exit 2; }
+      shift ;;
     --reconfigure)   RECONFIGURE=1 ;;
     --dry-run)       DRY_RUN=1 ;;
     --version)
@@ -5078,8 +5468,9 @@ ASSUME_YES="$(parse_bool "${ASSUME_YES:-0}" 0)"
 NONINTERACTIVE="$(parse_bool "${NONINTERACTIVE:-0}" 0)"
 KEEP_BUILD_TOOLS="$(parse_bool "${KEEP_BUILD_TOOLS:-0}" 0)"
 DRY_RUN="$(parse_bool "${DRY_RUN:-0}" 0)"
-if (( DRY_RUN )) && (( ! UNINSTALL )); then
-  die "--dry-run сейчас поддерживается только вместе с --uninstall."
+SAVE_TOKENS="$(parse_bool "${SAVE_TOKENS:-1}" 1)"
+if (( DRY_RUN )) && (( ! UNINSTALL )) && [[ -z "${RESTORE_BACKUP:-}" ]]; then
+  die "--dry-run поддерживается только вместе с --uninstall или --restore-backup."
 fi
 
 # confirm "вопрос" "дефолт(y/n)" -> 0 если да, 1 если нет; уважает --yes/--non-interactive
@@ -5144,9 +5535,18 @@ if (( UNINSTALL )); then
   exit 0
 fi
 
+if [[ -n "${RESTORE_BACKUP:-}" ]]; then
+  restore_config_backup "$RESTORE_BACKUP" || die "Откат из снимка не выполнен."
+  exit 0
+fi
+
 echo
 banner
 note "Лог сессии: $LOG_FILE"
+# Снимок управляемых файлов до любых изменений: при сбое посередине установки
+# останется точка возврата (архив 0600 в BACKUP_DIR). Первая установка — нечего
+# копировать, снимок не создаётся.
+create_config_backup || true
 
 step 0 "Preflight — ОС, ядро, ресурсы"
 
@@ -5258,6 +5658,9 @@ fi
 if [[ -n "$CUSTOM_CORE_URL" ]]; then
   warn "Включён кастомный Xray-core: $CUSTOM_CORE_URL"
   warn "Это сторонний бинарник, который Remnawave Node скачает при старте. Для продакшена закрепите конкретный release URL."
+  if [[ "$CUSTOM_CORE_URL" == */releases/latest/* ]]; then
+    warn "CUSTOM_CORE_URL — плавающая ссылка releases/latest: бинарник может измениться в любой момент, SHA256 не проверяется. Закрепите конкретный release URL."
+  fi
 fi
 if is_xhttp_target_local; then
   warn "XHTTP_TARGET=$XHTTP_TARGET (локальный self-steal) — экспериментальный режим:"
@@ -5507,7 +5910,7 @@ if (( ! QUICK_SETUP )); then
     uwuray)
       CUSTOM_CORE_URL="$(uwuray_core_url)" \
         || die "UwURay не поддерживает архитектуру $(uname -m)."
-      warn "UwURay: используется mutable URL latest — для продакшена закрепите конкретный release."
+      warn "UwURay: URL releases/latest — плавающий бинарник без проверки SHA256; для продакшена закрепите конкретный release URL (--custom-core-url https://.../releases/download/<tag>/...)."
       ;;
     custom)
       ask CUSTOM_CORE_URL "URL бинарника Xray (https://...)" "${CUSTOM_CORE_URL:-}"
@@ -5711,6 +6114,9 @@ is_safe_path "$CERT_DIR" \
 NODE_IMAGE="$(normalize_node_image "${NODE_IMAGE:-}")"
 [[ "$NODE_IMAGE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*(:[0-9]+)?/[a-zA-Z0-9._/-]+(:[a-zA-Z0-9._-]+)?(@sha256:[0-9a-fA-F]{64})?$ ]] \
   || die "Некорректная ссылка на образ: $NODE_IMAGE"
+if [[ "$NODE_IMAGE" != *@sha256:* ]]; then
+  warn "NODE_IMAGE=$NODE_IMAGE закреплён тегом, а не дайджестом: тег в реестре можно перезаписать. Для воспроизводимости укажите @sha256:..."
+fi
 [[ "$XCADDY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Некорректная версия xcaddy: $XCADDY_VERSION"
 [[ "$CADDY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Некорректная версия Caddy: $CADDY_VERSION"
 [[ "$CADDY_L4_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Некорректная версия caddy-l4: $CADDY_L4_VERSION"
@@ -5756,7 +6162,11 @@ grep -qF "source $ENV_STORE" /root/.bashrc 2>/dev/null \
   || printf '[ -f %q ] && source %q\n' "$ENV_STORE" "$ENV_STORE" >> /root/.bashrc
 ok "Переменные сохранены в $ENV_STORE (0600, подхват в .bashrc)"
 if [[ -n "${CLOUDFLARE_API_TOKEN:-}" || -n "${REMNAWAVE_API_TOKEN:-}" ]]; then
-  note "Токены сохранены в $ENV_STORE (0600) — ограничьте доступ к файлу и ротируйте при утечке; в логе токены не пишутся."
+  if [[ "$SAVE_TOKENS" == 0 ]]; then
+    note "--no-save-token: токены не записаны в $ENV_STORE (только в памяти на время запуска); при повторном запуске их придётся ввести снова. Ротируйте токены при утечке."
+  else
+    note "Токены сохранены в $ENV_STORE (0600) — ограничьте доступ к файлу и ротируйте при утечке; в логе токены не пишутся."
+  fi
 fi
 write_config_profile
 write_xray_template
@@ -5886,7 +6296,7 @@ fi
 
 mkdir -p /etc/docker
 if [[ ! -f /etc/docker/daemon.json ]]; then
-  cat > /etc/docker/daemon.json <<'EOF'
+  write_atomic /etc/docker/daemon.json 644 <<'EOF'
 {
   "log-driver": "json-file",
   "log-opts": { "max-size": "50m", "max-file": "5" },
@@ -6169,7 +6579,7 @@ else
     fi
   else
     warn "Не удалось скачать шаблон — устанавливаю минимальную локальную заглушку."
-    cat > "$SELF_STEAL_ROOT/index.html" <<EOF
+    write_atomic "$SELF_STEAL_ROOT/index.html" 644 <<EOF
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Secure workspace</title></head><body><main><h1>Secure file workspace</h1><form><label>Workspace ID <input autocomplete="off"></label><label>Password <input type="password" autocomplete="off"></label><button type="button">Sign in</button></form></main></body></html>
 EOF
   fi
@@ -6197,7 +6607,7 @@ else
 fi
 
 step 8 "sysctl-тюнинг (BBR/fq, UDP-буферы, fd-лимиты)"
-cat > /etc/sysctl.d/99-remnanode.conf <<'EOF'
+write_atomic /etc/sysctl.d/99-remnanode.conf 644 <<'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
@@ -6216,10 +6626,11 @@ fs.file-max = 1048576
 fs.nr_open = 1048576
 EOF
 modprobe tcp_bbr 2>/dev/null || true
-grep -q '^tcp_bbr' /etc/modules-load.d/bbr.conf 2>/dev/null || echo tcp_bbr > /etc/modules-load.d/bbr.conf
+grep -q '^tcp_bbr' /etc/modules-load.d/bbr.conf 2>/dev/null \
+  || printf 'tcp_bbr\n' | write_atomic /etc/modules-load.d/bbr.conf 644
 sysctl --system >/dev/null 2>&1 || warn "sysctl --system вернул ошибку по части ключей (не критично)."
 
-cat > /etc/security/limits.d/99-remnanode.conf <<'EOF'
+write_atomic /etc/security/limits.d/99-remnanode.conf 644 <<'EOF'
 * soft nofile 1048576
 * hard nofile 1048576
 root soft nofile 1048576
@@ -6310,24 +6721,22 @@ mkdir -p "$XRAY_LOG_DIR"
 chmod 755 "$XRAY_LOG_DIR" 2>/dev/null || true
 
 if [[ "$BUILD_COMPOSE" -eq 1 ]]; then
-  ( umask 077
-    cat > "$NODE_DIR/.env" <<EOF
+  write_atomic "$NODE_DIR/.env" 600 <<EOF
 NODE_PORT=$NODE_API_PORT
 SECRET_KEY=$SECRET_VALUE
 NODE_IMAGE=$NODE_IMAGE
 XRAY_LOG_DIR=$XRAY_LOG_DIR
 CUSTOM_CORE_URL=$CUSTOM_CORE_URL
 EOF
-  )
-  # Файл от старой версии мог остаться с другими правами: перезапись через
-  # redirection права не меняет, поэтому приводим к 0600 явно.
+  # Файл от старой версии мог остаться с другими правами: права приводим к
+  # 0600 явно, даже если запись шла атомарно.
   chmod 600 "$NODE_DIR/.env"
-  cat > "$NODE_DIR/docker-compose.yml" <<'EOF'
+  write_atomic "$NODE_DIR/docker-compose.yml" 644 <<'EOF'
 services:
   remnanode:
     container_name: remnanode
     hostname: remnanode
-    image: ${NODE_IMAGE:-remnawave/node:3.4.4}
+    image: ${NODE_IMAGE:-remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70}
     network_mode: host
     restart: always
     cap_add:
@@ -6354,15 +6763,13 @@ EOF
   ok "Записаны $NODE_DIR/.env (0600) и docker-compose.yml"
 else
   [[ -f "$NODE_DIR/docker-compose.yml" ]] || die "--no-compose, но $NODE_DIR/docker-compose.yml отсутствует."
-  ( umask 077
-    {
-      echo "NODE_PORT=$NODE_API_PORT"
-      echo "SECRET_KEY=$SECRET_VALUE"
-      echo "NODE_IMAGE=$NODE_IMAGE"
-      echo "XRAY_LOG_DIR=$XRAY_LOG_DIR"
-      echo "CUSTOM_CORE_URL=$CUSTOM_CORE_URL"
-    } > "$NODE_DIR/.env"
-  )
+  {
+    echo "NODE_PORT=$NODE_API_PORT"
+    echo "SECRET_KEY=$SECRET_VALUE"
+    echo "NODE_IMAGE=$NODE_IMAGE"
+    echo "XRAY_LOG_DIR=$XRAY_LOG_DIR"
+    echo "CUSTOM_CORE_URL=$CUSTOM_CORE_URL"
+  } | write_atomic "$NODE_DIR/.env" 600
   chmod 600 "$NODE_DIR/.env"
   ok "Обновлён $NODE_DIR/.env (compose оставлен как есть)"
 fi
@@ -6370,7 +6777,7 @@ fi
 # Ротация файловых логов Xray. Если образ пишет только в stdout, каталог пуст
 # и logrotate ничего не делает; Docker-драйвер уже ограничивает stdout.
 if [[ -d /etc/logrotate.d ]]; then
-  cat > /etc/logrotate.d/remnanode-xray <<EOF
+  write_atomic /etc/logrotate.d/remnanode-xray 644 <<EOF
 $XRAY_LOG_DIR/*.log {
   size 50M
   rotate 5
@@ -6519,6 +6926,10 @@ if (( ENABLE_WARP )) && [[ "$WARP_READY" == 1 ]]; then
   printf '   %s%sWARP%s\n' "${C_B:-}" "${C_MAG:-}" "${C_RST:-}"
   warp_verify
 fi
+
+# Таймер самопроверки: ежедневный запуск копии selfcheck.sh
+# (/usr/local/bin/remnanode-selfcheck) с уведомлениями при проблемах.
+selfcheck_install_timer
 
 prune_matching_files "$LOG_DIR" 'remnanode-setup-*.log' 10
 

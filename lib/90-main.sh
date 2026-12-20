@@ -71,11 +71,16 @@ while [[ $# -gt 0 ]]; do
     --api-token)
       echo "Флаг --api-token удалён: токен виден в ps и истории. Задайте REMNAWAVE_API_TOKEN в окружении." >&2
       exit 2 ;;
+    --no-save-token) SAVE_TOKENS=0 ;;
     --cloudflare)    CF_MODE_SETTING=1 ;;
     --no-cloudflare) CF_MODE_SETTING=0 ;;
     --quick)         QUICK_SETUP_SETTING=1 ;;
     --advanced)      QUICK_SETUP_SETTING=0 ;;
     --uninstall)     UNINSTALL=1 ;;
+    --restore-backup)
+      RESTORE_BACKUP="${2:-}"
+      [[ -n "$RESTORE_BACKUP" ]] || { echo "--restore-backup требует путь к архиву снимка" >&2; exit 2; }
+      shift ;;
     --reconfigure)   RECONFIGURE=1 ;;
     --dry-run)       DRY_RUN=1 ;;
     --version)
@@ -361,8 +366,9 @@ ASSUME_YES="$(parse_bool "${ASSUME_YES:-0}" 0)"
 NONINTERACTIVE="$(parse_bool "${NONINTERACTIVE:-0}" 0)"
 KEEP_BUILD_TOOLS="$(parse_bool "${KEEP_BUILD_TOOLS:-0}" 0)"
 DRY_RUN="$(parse_bool "${DRY_RUN:-0}" 0)"
-if (( DRY_RUN )) && (( ! UNINSTALL )); then
-  die "--dry-run сейчас поддерживается только вместе с --uninstall."
+SAVE_TOKENS="$(parse_bool "${SAVE_TOKENS:-1}" 1)"
+if (( DRY_RUN )) && (( ! UNINSTALL )) && [[ -z "${RESTORE_BACKUP:-}" ]]; then
+  die "--dry-run поддерживается только вместе с --uninstall или --restore-backup."
 fi
 
 # confirm "вопрос" "дефолт(y/n)" -> 0 если да, 1 если нет; уважает --yes/--non-interactive
@@ -427,9 +433,18 @@ if (( UNINSTALL )); then
   exit 0
 fi
 
+if [[ -n "${RESTORE_BACKUP:-}" ]]; then
+  restore_config_backup "$RESTORE_BACKUP" || die "Откат из снимка не выполнен."
+  exit 0
+fi
+
 echo
 banner
 note "Лог сессии: $LOG_FILE"
+# Снимок управляемых файлов до любых изменений: при сбое посередине установки
+# останется точка возврата (архив 0600 в BACKUP_DIR). Первая установка — нечего
+# копировать, снимок не создаётся.
+create_config_backup || true
 
 step 0 "Preflight — ОС, ядро, ресурсы"
 
@@ -541,6 +556,9 @@ fi
 if [[ -n "$CUSTOM_CORE_URL" ]]; then
   warn "Включён кастомный Xray-core: $CUSTOM_CORE_URL"
   warn "Это сторонний бинарник, который Remnawave Node скачает при старте. Для продакшена закрепите конкретный release URL."
+  if [[ "$CUSTOM_CORE_URL" == */releases/latest/* ]]; then
+    warn "CUSTOM_CORE_URL — плавающая ссылка releases/latest: бинарник может измениться в любой момент, SHA256 не проверяется. Закрепите конкретный release URL."
+  fi
 fi
 if is_xhttp_target_local; then
   warn "XHTTP_TARGET=$XHTTP_TARGET (локальный self-steal) — экспериментальный режим:"
@@ -790,7 +808,7 @@ if (( ! QUICK_SETUP )); then
     uwuray)
       CUSTOM_CORE_URL="$(uwuray_core_url)" \
         || die "UwURay не поддерживает архитектуру $(uname -m)."
-      warn "UwURay: используется mutable URL latest — для продакшена закрепите конкретный release."
+      warn "UwURay: URL releases/latest — плавающий бинарник без проверки SHA256; для продакшена закрепите конкретный release URL (--custom-core-url https://.../releases/download/<tag>/...)."
       ;;
     custom)
       ask CUSTOM_CORE_URL "URL бинарника Xray (https://...)" "${CUSTOM_CORE_URL:-}"
@@ -994,6 +1012,9 @@ is_safe_path "$CERT_DIR" \
 NODE_IMAGE="$(normalize_node_image "${NODE_IMAGE:-}")"
 [[ "$NODE_IMAGE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*(:[0-9]+)?/[a-zA-Z0-9._/-]+(:[a-zA-Z0-9._-]+)?(@sha256:[0-9a-fA-F]{64})?$ ]] \
   || die "Некорректная ссылка на образ: $NODE_IMAGE"
+if [[ "$NODE_IMAGE" != *@sha256:* ]]; then
+  warn "NODE_IMAGE=$NODE_IMAGE закреплён тегом, а не дайджестом: тег в реестре можно перезаписать. Для воспроизводимости укажите @sha256:..."
+fi
 [[ "$XCADDY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Некорректная версия xcaddy: $XCADDY_VERSION"
 [[ "$CADDY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Некорректная версия Caddy: $CADDY_VERSION"
 [[ "$CADDY_L4_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Некорректная версия caddy-l4: $CADDY_L4_VERSION"
@@ -1039,7 +1060,11 @@ grep -qF "source $ENV_STORE" /root/.bashrc 2>/dev/null \
   || printf '[ -f %q ] && source %q\n' "$ENV_STORE" "$ENV_STORE" >> /root/.bashrc
 ok "Переменные сохранены в $ENV_STORE (0600, подхват в .bashrc)"
 if [[ -n "${CLOUDFLARE_API_TOKEN:-}" || -n "${REMNAWAVE_API_TOKEN:-}" ]]; then
-  note "Токены сохранены в $ENV_STORE (0600) — ограничьте доступ к файлу и ротируйте при утечке; в логе токены не пишутся."
+  if [[ "$SAVE_TOKENS" == 0 ]]; then
+    note "--no-save-token: токены не записаны в $ENV_STORE (только в памяти на время запуска); при повторном запуске их придётся ввести снова. Ротируйте токены при утечке."
+  else
+    note "Токены сохранены в $ENV_STORE (0600) — ограничьте доступ к файлу и ротируйте при утечке; в логе токены не пишутся."
+  fi
 fi
 write_config_profile
 write_xray_template
@@ -1169,7 +1194,7 @@ fi
 
 mkdir -p /etc/docker
 if [[ ! -f /etc/docker/daemon.json ]]; then
-  cat > /etc/docker/daemon.json <<'EOF'
+  write_atomic /etc/docker/daemon.json 644 <<'EOF'
 {
   "log-driver": "json-file",
   "log-opts": { "max-size": "50m", "max-file": "5" },
@@ -1452,7 +1477,7 @@ else
     fi
   else
     warn "Не удалось скачать шаблон — устанавливаю минимальную локальную заглушку."
-    cat > "$SELF_STEAL_ROOT/index.html" <<EOF
+    write_atomic "$SELF_STEAL_ROOT/index.html" 644 <<EOF
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Secure workspace</title></head><body><main><h1>Secure file workspace</h1><form><label>Workspace ID <input autocomplete="off"></label><label>Password <input type="password" autocomplete="off"></label><button type="button">Sign in</button></form></main></body></html>
 EOF
   fi
@@ -1480,7 +1505,7 @@ else
 fi
 
 step 8 "sysctl-тюнинг (BBR/fq, UDP-буферы, fd-лимиты)"
-cat > /etc/sysctl.d/99-remnanode.conf <<'EOF'
+write_atomic /etc/sysctl.d/99-remnanode.conf 644 <<'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
@@ -1499,10 +1524,11 @@ fs.file-max = 1048576
 fs.nr_open = 1048576
 EOF
 modprobe tcp_bbr 2>/dev/null || true
-grep -q '^tcp_bbr' /etc/modules-load.d/bbr.conf 2>/dev/null || echo tcp_bbr > /etc/modules-load.d/bbr.conf
+grep -q '^tcp_bbr' /etc/modules-load.d/bbr.conf 2>/dev/null \
+  || printf 'tcp_bbr\n' | write_atomic /etc/modules-load.d/bbr.conf 644
 sysctl --system >/dev/null 2>&1 || warn "sysctl --system вернул ошибку по части ключей (не критично)."
 
-cat > /etc/security/limits.d/99-remnanode.conf <<'EOF'
+write_atomic /etc/security/limits.d/99-remnanode.conf 644 <<'EOF'
 * soft nofile 1048576
 * hard nofile 1048576
 root soft nofile 1048576
@@ -1593,24 +1619,22 @@ mkdir -p "$XRAY_LOG_DIR"
 chmod 755 "$XRAY_LOG_DIR" 2>/dev/null || true
 
 if [[ "$BUILD_COMPOSE" -eq 1 ]]; then
-  ( umask 077
-    cat > "$NODE_DIR/.env" <<EOF
+  write_atomic "$NODE_DIR/.env" 600 <<EOF
 NODE_PORT=$NODE_API_PORT
 SECRET_KEY=$SECRET_VALUE
 NODE_IMAGE=$NODE_IMAGE
 XRAY_LOG_DIR=$XRAY_LOG_DIR
 CUSTOM_CORE_URL=$CUSTOM_CORE_URL
 EOF
-  )
-  # Файл от старой версии мог остаться с другими правами: перезапись через
-  # redirection права не меняет, поэтому приводим к 0600 явно.
+  # Файл от старой версии мог остаться с другими правами: права приводим к
+  # 0600 явно, даже если запись шла атомарно.
   chmod 600 "$NODE_DIR/.env"
-  cat > "$NODE_DIR/docker-compose.yml" <<'EOF'
+  write_atomic "$NODE_DIR/docker-compose.yml" 644 <<'EOF'
 services:
   remnanode:
     container_name: remnanode
     hostname: remnanode
-    image: ${NODE_IMAGE:-remnawave/node:3.4.4}
+    image: ${NODE_IMAGE:-remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70}
     network_mode: host
     restart: always
     cap_add:
@@ -1637,15 +1661,13 @@ EOF
   ok "Записаны $NODE_DIR/.env (0600) и docker-compose.yml"
 else
   [[ -f "$NODE_DIR/docker-compose.yml" ]] || die "--no-compose, но $NODE_DIR/docker-compose.yml отсутствует."
-  ( umask 077
-    {
-      echo "NODE_PORT=$NODE_API_PORT"
-      echo "SECRET_KEY=$SECRET_VALUE"
-      echo "NODE_IMAGE=$NODE_IMAGE"
-      echo "XRAY_LOG_DIR=$XRAY_LOG_DIR"
-      echo "CUSTOM_CORE_URL=$CUSTOM_CORE_URL"
-    } > "$NODE_DIR/.env"
-  )
+  {
+    echo "NODE_PORT=$NODE_API_PORT"
+    echo "SECRET_KEY=$SECRET_VALUE"
+    echo "NODE_IMAGE=$NODE_IMAGE"
+    echo "XRAY_LOG_DIR=$XRAY_LOG_DIR"
+    echo "CUSTOM_CORE_URL=$CUSTOM_CORE_URL"
+  } | write_atomic "$NODE_DIR/.env" 600
   chmod 600 "$NODE_DIR/.env"
   ok "Обновлён $NODE_DIR/.env (compose оставлен как есть)"
 fi
@@ -1653,7 +1675,7 @@ fi
 # Ротация файловых логов Xray. Если образ пишет только в stdout, каталог пуст
 # и logrotate ничего не делает; Docker-драйвер уже ограничивает stdout.
 if [[ -d /etc/logrotate.d ]]; then
-  cat > /etc/logrotate.d/remnanode-xray <<EOF
+  write_atomic /etc/logrotate.d/remnanode-xray 644 <<EOF
 $XRAY_LOG_DIR/*.log {
   size 50M
   rotate 5
@@ -1802,6 +1824,10 @@ if (( ENABLE_WARP )) && [[ "$WARP_READY" == 1 ]]; then
   printf '   %s%sWARP%s\n' "${C_B:-}" "${C_MAG:-}" "${C_RST:-}"
   warp_verify
 fi
+
+# Таймер самопроверки: ежедневный запуск копии selfcheck.sh
+# (/usr/local/bin/remnanode-selfcheck) с уведомлениями при проблемах.
+selfcheck_install_timer
 
 prune_matching_files "$LOG_DIR" 'remnanode-setup-*.log' 10
 

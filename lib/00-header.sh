@@ -18,6 +18,7 @@ BUILD_ESSENTIAL_ADDED=0
 ASSUME_YES="${ASSUME_YES:-0}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 UNINSTALL=0
+RESTORE_BACKUP=""
 DRY_RUN="${DRY_RUN:-0}"
 # Интерактивное изменение настроек уже установленной ноды без переустановки.
 RECONFIGURE="${RECONFIGURE:-0}"
@@ -49,6 +50,9 @@ ENV_STORE_LOADED=0
 REMNAWAVE_PANEL_URL="${REMNAWAVE_PANEL_URL:-}"
 REMNAWAVE_API_TOKEN="${REMNAWAVE_API_TOKEN:-}"
 REMNAWAVE_AUTO_SETUP="${REMNAWAVE_AUTO_SETUP:-n}"
+# 1 — сохранять CLOUDFLARE_API_TOKEN и REMNAWAVE_API_TOKEN в ENV_STORE (0600);
+# 0 (--no-save-token) — держать их только в памяти на время запуска.
+SAVE_TOKENS="${SAVE_TOKENS:-1}"
 PANEL_CURL_CFG=""
 # Префикс ручных поддоменов (<prefix>1/<prefix>3) и имён объектов в панели.
 # Дефолт нужен и в Cloudflare-режиме: раньше при чистой установке PREFIX был
@@ -59,7 +63,14 @@ XRAY_TEMPLATE_CHOICE="${XRAY_TEMPLATE_CHOICE:-standard}"
 NODE_DIR="${NODE_DIR:-/opt/remnanode}"
 CERT_DIR="${CERT_DIR:-/etc/remna-certs}"
 ENV_STORE="${ENV_STORE:-/root/remnanode.env}"
-NODE_IMAGE="${NODE_IMAGE:-remnawave/node:3.4.4}"
+# Снимок управляемых файлов перед изменениями (ручной откат): архив 0600,
+# хранятся последние BACKUP_KEEP. Каталог создаётся, только если есть что копировать.
+BACKUP_DIR="${BACKUP_DIR:-/root/remnanode-backups}"
+BACKUP_KEEP="${BACKUP_KEEP:-5}"
+# Образ ноды закреплён тегом и дайджестом: тег в реестре можно перезаписать,
+# дайджест — нет. Дайджест — index multi-arch (amd64/arm64) remnawave/node:3.4.4.
+NODE_IMAGE_DEFAULT="remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70"
+NODE_IMAGE="${NODE_IMAGE:-$NODE_IMAGE_DEFAULT}"
 # Кастомный Xray-core для Remnawave Node (CUSTOM_CORE_URL). Пусто — штатный
 # Xray из образа. "uwuray" — предустановленный URL UwURay под архитектуру;
 # иначе полный https:// URL на бинарник. Мutable "latest" удобен, но не
@@ -200,6 +211,18 @@ REALITY_MIN_CLIENT_VER="${REALITY_MIN_CLIENT_VER:-0.0.0}"
 # (127.0.0.1:$SELF_STEAL_TLS_PORT); иначе host:port. Внешний target остаётся
 # дефолтом, пока local self-steal не подтверждён тестом (Xray-core #5923).
 XHTTP_TARGET="${XHTTP_TARGET:-www.gstatic.com:443}"
+# Selfcheck: установщик кладёт копию selfcheck.sh в /usr/local/bin и ставит
+# ежедневный systemd-таймер remnanode-selfcheck.timer. При ошибках и
+# предупреждениях selfcheck шлёт уведомление, если заданы Telegram- или
+# webhook-переменные (сохраняются в env-файле, 0600).
+SELFCHECK_RAW_URL="${SELFCHECK_RAW_URL:-https://raw.githubusercontent.com/bami7up/multi-protocol/main/selfcheck.sh}"
+SELFCHECK_BIN="/usr/local/bin/remnanode-selfcheck"
+SELFCHECK_SERVICE_NAME="remnanode-selfcheck"
+SELFCHECK_TIMER="${SELFCHECK_TIMER:-y}"
+SELFCHECK_ON_CALENDAR="${SELFCHECK_ON_CALENDAR:-*-*-* 06:15:00}"
+SELFCHECK_WEBHOOK_URL="${SELFCHECK_WEBHOOK_URL:-}"
+SELFCHECK_TELEGRAM_BOT_TOKEN="${SELFCHECK_TELEGRAM_BOT_TOKEN:-}"
+SELFCHECK_TELEGRAM_CHAT_ID="${SELFCHECK_TELEGRAM_CHAT_ID:-}"
 # ACME: auto — DNS-01 при наличии Cloudflare-токена, иначе HTTP-01; dns —
 # только DNS-01 (не останавливает Caddy и не рвёт 443/tcp); http — только
 # HTTP-01 (короткий простой 443/tcp на время challenge).
@@ -231,7 +254,9 @@ remnanode-setup.sh — установка ноды Remnawave (VLESS + Hysteria2 
   --keep-build-tools    не удалять Go, xcaddy, build-essential и кэши сборки после Caddy
                         (по умолчанию удаляются; нужно, только если Caddy будет пересобираться)
   --ssh-port N          явно указать SSH-порт для правила ufw
-  --node-image REF      образ ноды (по умолчанию remnawave/node:3.4.4)
+  --node-image REF      образ ноды (по умолчанию remnawave/node:3.4.4@sha256:...)
+  --no-save-token       не записывать CLOUDFLARE_API_TOKEN и REMNAWAVE_API_TOKEN
+                        в env-файл (они останутся только в памяти на время запуска)
   --custom-core-url URL кастомный Xray-core для ноды (CUSTOM_CORE_URL);
                         uwuray — предустановленный UwURay, либо https:// URL бинарника
   --node-tag TAG        уникальный тег балансировки ноды (A-Z0-9_:, до 32 символов)
@@ -262,7 +287,10 @@ remnanode-setup.sh — установка ноды Remnawave (VLESS + Hysteria2 
                         сертификаты, UFW-правила, env-файл); пакеты остаются
   --reconfigure         интерактивно изменить настройки уже установленной ноды
                         (тема фасада, XHTTP/CDN, WARP, minClientVer, ACME method)
-  --dry-run             показать, что удалит --uninstall, без изменений
+  --restore-backup FILE восстановить конфигурацию из снимка create_config_backup
+                        (проверяет пути и типы файлов; список UFW не применяется)
+  --dry-run             показать, что удалит --uninstall или восстановит --restore-backup,
+                        без изменений
   --version             показать версию/ревизию
   -y | --yes            авто-подтверждение всех «y/n» вопросов
   --non-interactive     не задавать вопросы: все значения из env/дефолтов
@@ -285,7 +313,9 @@ remnanode-setup.sh — установка ноды Remnawave (VLESS + Hysteria2 
   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ZONE,
   REMNAWAVE_PANEL_URL, REMNAWAVE_API_TOKEN, REMNAWAVE_AUTO_SETUP,
   QUICK_SETUP, SERVER_IP, NODE_DIR, CERT_DIR, ENV_STORE, KEEP_BUILD_TOOLS,
-  XRAY_LOG_DIR
+  SAVE_TOKENS, BACKUP_DIR, BACKUP_KEEP, XRAY_LOG_DIR,
+  SELFCHECK_WEBHOOK_URL, SELFCHECK_TELEGRAM_BOT_TOKEN, SELFCHECK_TELEGRAM_CHAT_ID,
+  SELFCHECK_TIMER, SELFCHECK_ON_CALENDAR
 
 Логические переменные (ENABLE_XHTTP, ENABLE_CDN, ENABLE_WARP, REMNAWAVE_AUTO_SETUP, QUICK_SETUP, KEEP_BUILD_TOOLS) понимают
 y/yes/1/true/on и n/no/0/false/off в любом регистре; пустое значение означает ответ по умолчанию.

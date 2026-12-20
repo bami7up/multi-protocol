@@ -1069,8 +1069,9 @@ fi
 ok "panel_fetch_node_secret: извлекает secretKey / pubKey и возвращает ошибку при сбое"
 
 # --- normalize_node_image и защита от голого образа «latest» -----------------
-[[ "$(normalize_node_image '')" == 'remnawave/node:3.4.4' ]] \
-  || fail "normalize_node_image '': ожидался remnawave/node:3.4.4"
+NODE_IMAGE_PIN='remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70'
+[[ "$(normalize_node_image '')" == "$NODE_IMAGE_PIN" ]] \
+  || fail "normalize_node_image '': ожидался закреплённый $NODE_IMAGE_PIN"
 [[ "$(normalize_node_image 'latest')" == 'remnawave/node:latest' ]] \
   || fail "normalize_node_image 'latest': голый тег не дополнен репозиторием"
 [[ "$(normalize_node_image '3.1.1')" == 'remnawave/node:3.1.1' ]] \
@@ -1084,11 +1085,11 @@ ok "panel_fetch_node_secret: извлекает secretKey / pubKey и возвр
 [[ "$(normalize_node_image 'registry.local:5000/remnawave/node:3.1.1')" == 'registry.local:5000/remnawave/node:3.1.1' ]] \
   || fail "normalize_node_image сломал реестр с портом"
 # shellcheck disable=SC2016
-grep -qF 'NODE_IMAGE="${NODE_IMAGE:-remnawave/node:3.4.4}"' "$SRC/lib/00-header.sh" \
-  || fail "дефолт NODE_IMAGE в установщике не remnawave/node:3.4.4"
+grep -qF "NODE_IMAGE_DEFAULT=\"$NODE_IMAGE_PIN\"" "$SRC/lib/00-header.sh" \
+  || fail "дефолт NODE_IMAGE в установщике не закреплён дайджестом $NODE_IMAGE_PIN"
 # shellcheck disable=SC2016
-grep -qF 'image: ${NODE_IMAGE:-remnawave/node:3.4.4}' "$SRC/lib/90-main.sh" \
-  || fail "в docker-compose.yml не указан image: \${NODE_IMAGE:-remnawave/node:3.4.4}"
+grep -qF "image: \${NODE_IMAGE:-$NODE_IMAGE_PIN}" "$SRC/lib/90-main.sh" \
+  || fail "в docker-compose.yml не указан закреплённый образ ноды"
 # shellcheck disable=SC2016
 if grep -qF 'image: ${NODE_IMAGE:-latest}' "$SRC/lib/90-main.sh"; then
   fail "в docker-compose.yml остался голый образ latest без репозитория"
@@ -1147,10 +1148,13 @@ ok "normalize_node_image и docker-compose.yml: голый образ latest и�
     || fail "write_config_profile: shortId не 8 hex-символов ($sid_vision)"
   node -e '
     const { createPrivateKey, createPublicKey } = require("node:crypto");
+    // X25519 privateKey в Xray — 32 сырых байта. Оборачиваем в PKCS8 DER:
+    // JWK с пустым x Node 24 отвергает (Invalid JWK OKP key).
+    const prefix = Buffer.from("302e020100300506032b656e04220420", "hex");
     for (const b64 of process.argv.slice(1)) {
       const raw = Buffer.from(b64, "base64");
       if (raw.length !== 32) process.exit(1);
-      const priv = createPrivateKey({ key: { kty: "OKP", crv: "X25519", d: raw.toString("base64url"), x: "" }, format: "jwk" });
+      const priv = createPrivateKey({ key: Buffer.concat([prefix, raw]), format: "der", type: "pkcs8" });
       const pub = createPublicKey(priv).export({ format: "jwk" });
       if (!pub.x || pub.x.length !== 43) process.exit(1);
     }
@@ -1503,5 +1507,149 @@ line_start="$(printf '%s\n' "$step9" | grep -n 'panel_trigger_node_start' | head
 (( line_auto < line_secret && line_secret < line_pull && line_pull < line_start )) \
   || fail "нарушен порядок шага 9: panel_auto_setup($line_auto) → SECRET_KEY($line_secret) → pull($line_pull) → sync($line_start)"
 ok "шаг «Нода Remnawave»: нода создаётся в панели ДО запроса SECRET_KEY и docker compose pull"
+
+# --- Атомарная запись управляемых файлов (temp + mv) ------------------------
+atomic_dir="$WORK/atomic"
+mkdir -p "$atomic_dir"
+target="$atomic_dir/target.conf"
+printf 'old\n' > "$target"
+write_atomic "$target" 600 <<'EOF'
+new-line-1
+new-line-2
+EOF
+[[ "$(cat "$target")" == $'new-line-1\nnew-line-2' ]] || fail "write_atomic не записал содержимое"
+[[ "$(stat -c '%a' "$target")" == 600 ]] || fail "write_atomic не выставил права 0600"
+[[ -z "$(find "$atomic_dir" -name '.*.tmp.*' -o -name '*.tmp.*')" ]] \
+  || fail "write_atomic оставил временные файлы: $(find "$atomic_dir" -name '.*.tmp.*' -o -name '*.tmp.*')"
+# Ошибка записи (путь проходит через обычный файл) не портит цель.
+blocker="$atomic_dir/blocker"
+printf 'keep\n' > "$blocker"
+if write_atomic "$blocker/sub/file" 644 <<<'x' 2>/dev/null; then
+  fail "write_atomic счёл успехом запись по недоступному пути"
+fi
+[[ "$(cat "$blocker")" == keep ]] || fail "write_atomic повредил существующий файл при ошибке"
+ok "write_atomic: содержимое, права 0600, без временных файлов, ошибка не портит цель"
+
+# render_caddyfile пишет Caddyfile атомарно: рядом не остаются *.tmp.*.
+CADDYFILE_PATH="$atomic_dir/Caddyfile"
+SELF_STEAL_HOST="test.local"
+SELF_STEAL_ROOT="$WORK/www"
+CERT_DIR="$WORK/certs"
+SELF_STEAL_TLS_PORT=9443
+SELF_STEAL_HTTP_PORT=""
+ENABLE_XHTTP=0
+ENABLE_CDN=0
+render_caddyfile || fail "render_caddyfile завершился с ошибкой"
+[[ -s "$CADDYFILE_PATH" ]] || fail "render_caddyfile не создал Caddyfile"
+[[ -z "$(find "$atomic_dir" -name '*.tmp.*' -o -name '.*.tmp.*')" ]] \
+  || fail "render_caddyfile оставил временный файл: $(find "$atomic_dir" -name '*.tmp.*' -o -name '.*.tmp.*')"
+grep -qF "redir https://test.local{uri} permanent" "$CADDYFILE_PATH" \
+  || fail "Caddyfile после атомарной записи потерял редирект"
+ok "render_caddyfile: Caddyfile пишется через временный файл + mv"
+
+# --- selfcheck.sh: уведомления при проблемах и --notify-test ----------------
+mkdir -p "$WORK/fakebin"
+cat > "$WORK/fakebin/curl" <<'CURLSTUB'
+#!/usr/bin/env bash
+for ((i = 1; i <= $#; i++)); do
+  if [[ "${!i}" == "-K" ]]; then
+    j=$((i + 1))
+    cat "${!j}" >> "$CURL_LOG" 2>/dev/null || true
+  fi
+done
+printf 'ARGS %s\n' "$*" >> "$CURL_LOG"
+exit 0
+CURLSTUB
+chmod +x "$WORK/fakebin/curl"
+
+curl_log="$WORK/curl-telegram.log"
+if ! out="$(PATH="$WORK/fakebin:$PATH" CURL_LOG="$curl_log" ENV_STORE="$WORK/no-env" \
+    SELFCHECK_TELEGRAM_BOT_TOKEN=test-token SELFCHECK_TELEGRAM_CHAT_ID=42 \
+    bash "$SRC/selfcheck.sh" --notify-test 2>&1)"; then
+  fail "selfcheck --notify-test (Telegram) завершился с ошибкой: $out"
+fi
+[[ "$out" == *"Тестовое уведомление отправлено"* ]] || fail "selfcheck --notify-test не сообщил об отправке: $out"
+grep -q 'api.telegram.org/bot' "$curl_log" || fail "selfcheck --notify-test не сформировал запрос к Telegram"
+grep -q 'chat_id=42' "$curl_log" || fail "selfcheck --notify-test не передал chat_id"
+
+curl_log2="$WORK/curl-webhook.log"
+rc=0
+PATH="$WORK/fakebin:$PATH" CURL_LOG="$curl_log2" ENV_STORE="$WORK/no-env" \
+  CERT_DIR="$WORK/no-certs" SELFCHECK_WEBHOOK_URL="https://example.invalid/hook" \
+  bash "$SRC/selfcheck.sh" --quiet >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 2 ]] || fail "selfcheck с отсутствующим CERT_DIR должен вернуть 2, а не $rc"
+grep -q 'https://example.invalid/hook' "$curl_log2" || fail "selfcheck не отправил webhook при ошибке"
+grep -q '"text"' "$curl_log2" || fail "selfcheck webhook без JSON-поля text"
+grep -q 'FAIL:' "$curl_log2" || fail "selfcheck webhook не содержит описания проблем"
+help_out="$(bash "$SRC/selfcheck.sh" -h)"
+[[ "$help_out" == *"--notify-test"* && "$help_out" != *"set -u"* ]] \
+  || fail "selfcheck -h печатает не только справку: $help_out"
+ok "selfcheck.sh: Telegram/webhook-уведомления при проблемах, --notify-test и справка"
+
+# --- selfcheck.sh: контейнер remnanode через docker inspect ----------------
+cat > "$WORK/fakebin/docker" <<'DOCKERSTUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == inspect ]]; then
+  printf '%s\n' "${DOCKER_INSPECT_OUT:-running 0}"
+  exit "${DOCKER_INSPECT_RC:-0}"
+fi
+exit 0
+DOCKERSTUB
+chmod +x "$WORK/fakebin/docker"
+
+# run_selfcheck_docker <вывод docker inspect> <код возврата> [NODE_IMAGE]
+run_selfcheck_docker() {
+  local out rc=0
+  out="$(PATH="$WORK/fakebin:$PATH" ENV_STORE="$WORK/no-env" CERT_DIR="$WORK/no-certs" \
+    NODE_IMAGE="${3:-}" \
+    SELFCHECK_WEBHOOK_URL= SELFCHECK_TELEGRAM_BOT_TOKEN= SELFCHECK_TELEGRAM_CHAT_ID= \
+    DOCKER_INSPECT_OUT="$1" DOCKER_INSPECT_RC="${2:-0}" \
+    bash "$SRC/selfcheck.sh" 2>&1)" || rc=$?
+  printf '%s\n' "$out"
+  return "$rc"
+}
+
+out="$(run_selfcheck_docker 'running 0' 0)" || true
+[[ "$out" == *"✔ контейнер remnanode запущен"* ]] \
+  || fail "selfcheck не подтвердил запущенный контейнер remnanode: $out"
+[[ "$out" == *"✔ перезапусков контейнера remnanode: 0"* ]] \
+  || fail "selfcheck не показывает 0 перезапусков: $out"
+
+out="$(run_selfcheck_docker 'exited 0' 0)" || true
+[[ "$out" == *"✖ контейнер remnanode не запущен (статус: exited)"* ]] \
+  || fail "selfcheck не сообщает о не запущенном контейнере: $out"
+
+out="$(run_selfcheck_docker 'running 5' 0)" || true
+[[ "$out" == *"▲ контейнер remnanode перезапускался 5 раз"* ]] \
+  || fail "selfcheck не предупреждает о 5 перезапусках: $out"
+
+out="$(run_selfcheck_docker 'running 12' 0)" || true
+[[ "$out" == *"✖ контейнер remnanode перезапускался 12 раз"* ]] \
+  || fail "selfcheck не считает 12 перезапусков ошибкой: $out"
+
+out="$(run_selfcheck_docker 'Error response from daemon: No such object: remnanode' 1)" || true
+[[ "$out" == *"✖ контейнер remnanode не найден"* ]] \
+  || fail "selfcheck не сообщает об отсутствующем контейнере: $out"
+
+out="$(run_selfcheck_docker 'running 1' 0)" || true
+[[ "$out" == *"✔ перезапусков контейнера remnanode: 1"* ]] \
+  || fail "одиночный перезапуск не должен считаться проблемой: $out"
+
+out="$(run_selfcheck_docker 'running 0 remnawave/node:3.4.4' 0 'remnawave/node:3.4.4')" || true
+[[ "$out" == *"✔ образ контейнера remnanode совпадает с NODE_IMAGE"* ]] \
+  || fail "selfcheck не подтверждает совпадение образа: $out"
+
+out="$(run_selfcheck_docker 'running 0 remnawave/node:3.3.0' 0 'remnawave/node:3.4.4')" || true
+[[ "$out" == *"▲ контейнер remnanode запущен с образом remnawave/node:3.3.0, а NODE_IMAGE=remnawave/node:3.4.4"* ]] \
+  || fail "selfcheck не предупреждает о дрейфе образа: $out"
+ok "selfcheck.sh: контейнер remnanode — статус, перезапуски (0/1/5/12), дрейф образа и отсутствие контейнера"
+
+# Календарь таймера: допустимое выражение и отказ на мусоре/инъекции.
+expect_valid   selfcheck_calendar_valid '*-*-* 06:15:00'
+expect_valid   selfcheck_calendar_valid 'daily'
+expect_invalid selfcheck_calendar_valid ''
+expect_invalid selfcheck_calendar_valid $'*-*-* 06:15:00\nExecStart=/bin/sh'
+expect_invalid selfcheck_calendar_valid '*-*-* 06:15:00; rm -rf /'
+ok "selfcheck_calendar_valid: принимает OnCalendar, отвергает перенос строки и инъекцию"
 
 printf 'все проверки функций установщика прошли\n'

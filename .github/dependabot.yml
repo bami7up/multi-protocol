@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # GitHub Actions закреплены по SHA: Dependabot обновляет и SHA, и комментарий
+  # с версией, поэтому зависимости сборки не отстают от патчей безопасности.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci

@@ -49,6 +49,8 @@ jobs:
           shellcheck -x tests/env-flags-checks.sh
           bash -n tests/warp-checks.sh
           shellcheck -x tests/warp-checks.sh
+          bash -n tests/reliability-checks.sh
+          shellcheck -x tests/reliability-checks.sh
 
       - name: Unit-test installer validation functions
         run: bash tests/installer-funcs-checks.sh
@@ -58,6 +60,9 @@ jobs:
 
       - name: Unit-test WARP integration
         run: bash tests/warp-checks.sh
+
+      - name: Test reliability (backup snapshot, idempotent env, bad input)
+        run: bash tests/reliability-checks.sh
 
       - name: Validate JSON5 templates
         run: |
@@ -507,12 +512,12 @@ jobs:
             fail "ошибки создания хостов снова глушатся в /dev/null"
           fi
 
-          # 50. Образ ноды всегда содержит репозиторий (remnawave/node:3.4.4),
-          #     а не голый тег «latest», который вызывает pull access denied.
+          # 50. Образ ноды закреплён тегом И дайджестом (3.4.4), а не плавающим
+          #     тегом или голым «latest» (pull access denied / подмена тега).
           grep -q '^normalize_node_image() {' remnanode-setup.sh \
             || fail "нет normalize_node_image (голый тег в NODE_IMAGE сломает docker compose pull)"
-          grep -qF 'NODE_IMAGE="${NODE_IMAGE:-remnawave/node:3.4.4}"' remnanode-setup.sh \
-            || fail "дефолт NODE_IMAGE не remnawave/node:3.4.4"
+          grep -qF 'NODE_IMAGE_DEFAULT="remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70"' remnanode-setup.sh \
+            || fail "дефолт NODE_IMAGE не закреплён дайджестом remnawave/node:3.4.4@sha256:..."
           if grep -qF 'image: ${NODE_IMAGE:-latest}' remnanode-setup.sh; then
             fail "в docker-compose.yml вернулся голый образ latest без репозитория"
           fi
@@ -703,3 +708,28 @@ jobs:
             || fail "tests/warp-checks.sh не прошёл"
 
           echo "✔ инварианты WARP на месте"
+
+          # 65. Снимок конфигурации перед изменениями и --no-save-token.
+          grep -q '^create_config_backup() {' remnanode-setup.sh \
+            || fail "нет create_config_backup (снимок перед изменениями)"
+          grep -qF 'create_config_backup || true' remnanode-setup.sh \
+            || fail "create_config_backup не вызывается перед установкой"
+          grep -qF -- '--no-save-token' remnanode-setup.sh \
+            || fail "usage() не описывает --no-save-token"
+          grep -qF 'SAVE_TOKENS' remnanode-setup.sh \
+            || fail "SAVE_TOKENS не используется"
+          grep -qF -- '--no-save-token' README.md \
+            || fail "README не описывает --no-save-token"
+          grep -qF 'create_config_backup' README.md \
+            || fail "README не описывает снимок конфигурации"
+          grep -q '^restore_config_backup() {' remnanode-setup.sh \
+            || fail "нет restore_config_backup (безопасный откат из снимка)"
+          grep -qF -- '--restore-backup' remnanode-setup.sh \
+            || fail "usage() не описывает --restore-backup"
+          grep -qF -- '--restore-backup' README.md \
+            || fail "README не описывает --restore-backup"
+          if grep -qF 'распаковать архив в `/`' README.md; then
+            fail "README всё ещё советует распаковывать снимок в /"
+          fi
+          bash tests/reliability-checks.sh >/dev/null \
+            || fail "tests/reliability-checks.sh не прошёл"

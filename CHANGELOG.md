@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Снимок конфигурации перед установкой:** `create_config_backup` пишет архив управляемых файлов (NODE_DIR, env, Caddyfile, юниты selfcheck/WARP, sysctl/limits/logrotate, правила UFW) в `/root/remnanode-backups/` (0600, каталог 0700), хранит последние `BACKUP_KEEP=5`. Путь к снимку печатается при сбое установки; `--uninstall` архивы сохраняет. Безопасный откат — `--restore-backup ARCHIVE` (`restore_config_backup`): проверяет пути и типы файлов, распаковывает во временный каталог и переносит только управляемые файлы; `ufw-rules.txt` остаётся справочным. Работает с `--dry-run`.
+- **`--no-save-token` / `SAVE_TOKENS=0`:** токены Cloudflare и панели не пишутся в env-файл и остаются только в памяти на время запуска; в итоговом выводе есть напоминание о ротации.
+- **Дрейф образа в selfcheck:** `docker inspect` сравнивает `Config.Image` контейнера с `NODE_IMAGE` из env и предупреждает, если контейнер запущен с другим образом.
+- **Тесты надёжности:** `tests/reliability-checks.sh` — снимок и его ротация, идемпотентность `write_env_store`, `SAVE_TOKENS=0`, ошибочная запись не портит файл, валидация ввода до записи env.
+- **Dependabot и проверка пинов:** `.github/dependabot.yml` обновляет GitHub Actions; `.github/workflows/version-check.yml` еженедельно сверяет `GO_VERSION`, `CADDY_VERSION`, `CADDY_L4_VERSION`, `XCADDY_VERSION` с upstream и пишет предупреждение в summary.
+- **Таймер selfcheck:** установщик кладёт копию `selfcheck.sh` в `/usr/local/bin/remnanode-selfcheck` и включает ежедневный `remnanode-selfcheck.timer` (06:15 + случайная задержка, `Persistent=true`; отключается `SELFCHECK_TIMER=n`, расписание — `SELFCHECK_ON_CALENDAR`). `--uninstall` снимает юнит и бинарь. Реализация — `lib/65-selfcheck.sh`.
+- **selfcheck: контейнер `remnanode`:** проверка через `docker inspect` — запущен ли контейнер (`State.Status`) и число перезапусков (`RestartCount`: `>=3` — предупреждение, `>=10` — ошибка); при отсутствии контейнера или недоступном Docker — явная ошибка/предупреждение в итоге и уведомлении.
+- **Уведомления selfcheck:** при предупреждениях/ошибках `selfcheck.sh` шлёт сообщение в Telegram (`SELFCHECK_TELEGRAM_BOT_TOKEN` + `SELFCHECK_TELEGRAM_CHAT_ID`) и/или webhook (`SELFCHECK_WEBHOOK_URL`, POST JSON `{"text": "..."}`). Токены передаются curl через временный `-K`-файл 0600. Флаг `--notify-test` проверяет канал. Переменные сохраняются в `remnanode.env` (0600).
+
+### Changed
+- **Образ ноды закреплён дайджестом:** `NODE_IMAGE` по умолчанию — `remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70` (index multi-arch). Тег без `@sha256:` даёт предупреждение; ссылка `CUSTOM_CORE_URL` на `releases/latest` предупреждает о плавающем бинарнике без проверки SHA256.
+- **Атомарная запись управляемых файлов:** `write_atomic` (временный файл рядом с целью + `mv`) для Caddyfile, `remnanode.env`, `.env` и `docker-compose.yml` ноды, `daemon.json`, sysctl/limits/logrotate, конфига и юнитов WARP, юнитов selfcheck. Прерывание посреди записи больше не оставляет обрезанный конфиг.
+
 ## [1.3.0] — 2026-11-10
 
 ### Added

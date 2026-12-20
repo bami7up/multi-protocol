@@ -133,11 +133,15 @@ cdn_routes_block() {
 render_caddyfile() {
   # Генерирует Caddyfile в $CADDYFILE_PATH. Вынесено из main, чтобы
   # интеграционный тест вызывал функцию, а не извлекал heredoc sed/awk.
-# Маршрут XHTTP вырезается целиком, когда XHTTP выключен: иначе Caddy уводил бы
-# SNI XHTTP в 127.0.0.1:10444, где после отключения inbound'а никто не слушает.
-XHTTP_L4_BLOCK="$(xhttp_l4_block)"
-CDN_L4_BLOCK="$(cdn_l4_block)"
-cat > "$CADDYFILE_PATH" <<EOF
+  # Сборка идёт в write_atomic (временный файл + mv): прерывание посреди
+  # генерации не оставит недописанный Caddyfile.
+  mkdir -p "$(dirname "$CADDYFILE_PATH")" || return 1
+  # Маршрут XHTTP вырезается целиком, когда XHTTP выключен: иначе Caddy уводил бы
+  # SNI XHTTP в 127.0.0.1:10444, где после отключения inbound'а никто не слушает.
+  XHTTP_L4_BLOCK="$(xhttp_l4_block)"
+  CDN_L4_BLOCK="$(cdn_l4_block)"
+  {
+    cat <<EOF
 {
   admin off
   auto_https disable_redirects
@@ -187,7 +191,7 @@ if (( ENABLE_XHTTP )) && is_xhttp_target_local && [[ "$XHTTP_SNI" != "$SELF_STEA
   # внутренний сертификат (`tls internal`): REALITY-клиент не проверяет цепочку
   # target, ему важен только согласованный TLS-handshake. Отдельный блок нужен,
   # потому что сертификат self-steal домена не подходит для чужого SNI.
-  cat >> "$CADDYFILE_PATH" <<EOF
+  cat <<EOF
 
 https://$XHTTP_SNI:$SELF_STEAL_TLS_PORT {
   bind 127.0.0.1
@@ -213,7 +217,7 @@ if (( ENABLE_CDN )); then
   # всё остальное — тот же фасад, что и на self-steal сайте. Сторонний сканер
   # по CDN-хосту видит обычный веб-сайт. Xray при этом не смотрит наружу.
   CDN_ROUTES_BLOCK="$(cdn_routes_block)"
-  cat >> "$CADDYFILE_PATH" <<EOF
+  cat <<EOF
 
 https://$CDN_HOST:$CDN_TLS_PORT {
   bind 127.0.0.1
@@ -233,5 +237,6 @@ $CDN_ROUTES_BLOCK
   file_server
 }
 EOF
-fi
+  fi
+  } | write_atomic "$CADDYFILE_PATH" 644
 }

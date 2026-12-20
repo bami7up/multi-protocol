@@ -1,0 +1,64 @@
+name: Check pinned dependency versions
+
+# Напоминание об обновлениях: Go, Caddy, caddy-l4 и xcaddy закреплены версиями
+# в lib/00-header.sh. Задача не ломает сборку — она пишет предупреждение в
+# summary, если upstream выпустил более новый стабильный релиз.
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Compare pinned versions with upstream releases
+        run: |
+          set -euo pipefail
+          header=lib/00-header.sh
+          pin() {
+            sed -n "s/^$1=\"\\(.*\\)\"\$/\\1/p" "$header" | head -1
+          }
+          caddy_pin="$(sed -n 's/^CADDY_VERSION="${CADDY_VERSION:-\([^"]*\)}"/\1/p' "$header" | head -1)"
+          l4_pin="$(sed -n 's/^CADDY_L4_VERSION="${CADDY_L4_VERSION:-\([^"]*\)}"/\1/p' "$header" | head -1)"
+          xcaddy_pin="$(sed -n 's/^XCADDY_VERSION="${XCADDY_VERSION:-\([^"]*\)}"/\1/p' "$header" | head -1)"
+          go_pin="$(pin GO_VERSION)"
+
+          latest_tag() {
+            curl -fsSL --max-time 20 "https://api.github.com/repos/$1/releases/latest" \
+              | jq -r '.tag_name // empty' 2>/dev/null || true
+          }
+          latest_go() {
+            curl -fsSL --max-time 20 'https://go.dev/dl/?mode=json' \
+              | jq -r '.[0].version // empty' 2>/dev/null | sed 's/^go//' || true
+          }
+
+          check() {
+            local name="$1" current="$2" latest="$3"
+            if [[ -z "$latest" ]]; then
+              echo "- $name: закреплено \`$current\`, последний релиз не получен" >> "$GITHUB_STEP_SUMMARY"
+              return
+            fi
+            if [[ "$current" == "$latest" ]]; then
+              echo "- $name: \`$current\` — актуально" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- $name: закреплено \`$current\`, доступно \`$latest\`" >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning title=$name::$name обновлён до $latest (закреплено $current)"
+            fi
+          }
+
+          {
+            echo "### Закреплённые версии"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          check Go "$go_pin" "$(latest_go)"
+          check Caddy "$caddy_pin" "$(latest_tag caddyserver/caddy)"
+          check caddy-l4 "$l4_pin" "$(latest_tag mholt/caddy-l4)"
+          check xcaddy "$xcaddy_pin" "$(latest_tag caddyserver/xcaddy)"
