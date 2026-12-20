@@ -65,6 +65,25 @@ prune_matching_files() {
   done
 }
 
+# Атомарная запись управляемого файла: содержимое из stdin пишется во временный
+# файл в том же каталоге и переименовывается поверх цели. Прерывание посреди
+# записи (OOM, Ctrl+C, сбой питания) не оставит обрезанный Caddyfile, env или
+# docker-compose: старый файл остаётся целым до самого mv.
+# Использование: write_atomic <путь> <права> <<EOF ... EOF
+write_atomic() {
+  local path="$1" mode="${2:-644}" dir tmp
+  dir="$(dirname "$path")"
+  mkdir -p "$dir" || return 1
+  tmp="$(mktemp "$dir/.$(basename "$path").tmp.XXXXXX")" || return 1
+  if cat > "$tmp"; then
+    chmod "$mode" "$tmp" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
+    mv -f -- "$tmp" "$path" || { rm -f -- "$tmp"; return 1; }
+  else
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
 remove_managed_ufw_rules() {
   local rule_no removed=0
   local -a rule_numbers=()
@@ -396,7 +415,7 @@ normalize_node_image() {
   local img="${1:-}"
   img="$(printf '%s' "$img" | tr -d '[:space:]')"
   if [[ -z "$img" ]]; then
-    printf 'remnawave/node:3.4.4'
+    printf 'remnawave/node:3.4.4@sha256:19ca38195f699f59c0e5978489a18173234aca4b1bd29bab495b16e9d6423f70'
   elif [[ "$img" != */* ]]; then
     if [[ "$img" == @sha256:* ]]; then
       printf 'remnawave/node%s' "$img"
@@ -690,6 +709,9 @@ on_err() {
   printf '\n %s✖ НЕПРЕДВИДЕННЫЙ СБОЙ%s код=%s строка=%s\n   %s%s%s\n' \
     "$C_RED$C_B" "${C_RST:-}" "$ec" "$line" "${C_DIM:-}${C_GRY:-}" "$cmd" "${C_RST:-}" >&2
   printf '   Полный лог: %s\n' "$LOG_FILE" >&2
+  if [[ -n "${LAST_BACKUP_ARCHIVE:-}" && -f "$LAST_BACKUP_ARCHIVE" ]]; then
+    printf '   Снимок конфигурации до изменений: %s\n' "$LAST_BACKUP_ARCHIVE" >&2
+  fi
   exit "$ec"
 }
 
@@ -731,6 +753,212 @@ on_exit() {
     fi
   fi
   exit "$ec"
+}
+
+# Снимок управляемых файлов перед изменениями: архив 0600 в BACKUP_DIR, хранятся
+# последние BACKUP_KEEP. Даёт ручной откат, если установка прервалась на середине.
+# Ошибка снимка не останавливает установку — только предупреждение.
+managed_config_paths() {
+  printf '%s\n' \
+    "$NODE_DIR" "$ENV_STORE" "$CADDYFILE_PATH" \
+    "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.service" \
+    "/etc/systemd/system/${SELFCHECK_SERVICE_NAME}.timer" \
+    "$WARP_CONF" "$WARP_RP_FILTER_FILE" \
+    /etc/systemd/system/remnawave-warp-watchdog.service \
+    /etc/systemd/system/remnawave-warp-watchdog.timer \
+    /etc/logrotate.d/remnanode-xray \
+    /etc/sysctl.d/99-remnanode.conf \
+    /etc/modules-load.d/bbr.conf \
+    /etc/security/limits.d/99-remnanode.conf
+}
+
+create_config_backup() {
+  local stamp archive tmp stage rel
+  local -a candidates=() present=() rels=()
+  if (( DRY_RUN )); then return 0; fi
+  [[ -n "${BACKUP_DIR:-}" && "${BACKUP_DIR}" == /* ]] || return 0
+  mapfile -t candidates < <(managed_config_paths)
+  for rel in "${candidates[@]}"; do
+    [[ -n "$rel" && -e "$rel" ]] || continue
+    present+=("$rel")
+  done
+  (( ${#present[@]} > 0 )) || return 0
+  if ! mkdir -p "$BACKUP_DIR"; then
+    warn "Не удалось создать $BACKUP_DIR — снимок конфигурации не сделан."
+    return 1
+  fi
+  chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  archive="$BACKUP_DIR/remnanode-backup-$stamp.tar.gz"
+  stage="$(mktemp -d)" || return 1
+  tmp="$BACKUP_DIR/.remnanode-backup-$stamp.tmp.$$"
+  : > "$stage/ufw-rules.txt"
+  if have ufw; then
+    ufw status numbered > "$stage/ufw-rules.txt" 2>/dev/null || true
+  fi
+  for rel in "${present[@]}"; do rels+=("${rel#/}"); done
+  if ! ( umask 077; tar -czf "$tmp" -C "$stage" ufw-rules.txt -C / "${rels[@]}" ) 2>/dev/null; then
+    rm -rf -- "$stage" "$tmp"
+    warn "Не удалось создать снимок конфигурации — продолжаю без него."
+    return 1
+  fi
+  rm -rf -- "$stage"
+  chmod 600 "$tmp" 2>/dev/null || true
+  if ! mv -f -- "$tmp" "$archive"; then
+    rm -f -- "$tmp"
+    warn "Не удалось сохранить снимок конфигурации — продолжаю без него."
+    return 1
+  fi
+  LAST_BACKUP_ARCHIVE="$archive"
+  prune_matching_files "$BACKUP_DIR" 'remnanode-backup-*.tar.gz' "${BACKUP_KEEP:-5}"
+  note "Снимок конфигурации: $archive (хранятся последние ${BACKUP_KEEP:-5})."
+}
+
+# Безопасное восстановление из снимка create_config_backup.
+# Архив не распаковывается в /: сначала проверяются имена (без ведущего /, без
+# .. и .), типы (только обычные файлы и каталоги) и состав (только управляемые
+# пути и ufw-rules.txt). Затем архив распаковывается в приватный временный
+# каталог, а файлы переносятся на место через временный файл рядом с целью.
+# ufw-rules.txt — справочный список, его не восстанавливаем.
+_restore_backup_safe_rel() {
+  local rel="$1" part
+  local -a parts=()
+  [[ -n "$rel" && "$rel" != /* && "$rel" != *$'\n'* ]] || return 1
+  local IFS='/'
+  read -r -a parts <<< "$rel"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" && "$part" != "." && "$part" != ".." ]] || return 1
+  done
+}
+
+_restore_backup_allowed() {
+  local rel="$1" is_dir="$2" p prel node_rel
+  if [[ "$is_dir" == 0 && "$rel" == "ufw-rules.txt" ]]; then return 0; fi
+  node_rel="${NODE_DIR:-}"
+  node_rel="${node_rel%/}"
+  node_rel="${node_rel#/}"
+  # NODE_DIR из env не должен быть системным каталогом вроде /etc или /root:
+  # иначе префикс NODE_DIR открыл бы восстановление чужих файлов.
+  if [[ "$node_rel" == */* && "/$node_rel/" != *"/../"* && "/$node_rel/" != *"/./"* ]]; then
+    if [[ "$rel" == "$node_rel" || "$rel" == "$node_rel/"* ]]; then return 0; fi
+  fi
+  while IFS= read -r p; do
+    [[ -n "$p" && "$p" != "$NODE_DIR" && "$p" == /* ]] || continue
+    prel="${p#/}"
+    [[ -n "$prel" ]] || continue
+    if [[ "$is_dir" == 0 && "$rel" == "$prel" ]]; then return 0; fi
+    if [[ "$is_dir" == 1 && "$prel" == "$rel/"* ]]; then return 0; fi
+  done < <(managed_config_paths)
+  return 1
+}
+
+_restore_config_backup_into() {
+  local archive="$1" stage="$2" listing types line rel name dest tmp is_dir
+  local -a files=() restore_files=()
+  # Список и типы проверяем до распаковки: tar не должен писать даже во временный
+  # каталог, пока в архиве есть ссылки, устройства или пути вне управляемых.
+  if ! listing="$(tar -tzf "$archive" 2>/dev/null)"; then
+    warn "Не удалось прочитать архив снимка: $archive"
+    return 1
+  fi
+  if ! types="$(tar -tvzf "$archive" 2>/dev/null)"; then
+    warn "Не удалось прочитать архив снимка: $archive"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    case "${line:0:1}" in
+      -|d) ;;
+      *) warn "Снимок содержит ссылку, устройство или спецфайл — восстановление отменено."; return 1 ;;
+    esac
+  done <<< "$types"
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    is_dir=0
+    rel="$name"
+    if [[ "$rel" == */ ]]; then is_dir=1; rel="${rel%/}"; fi
+    if ! _restore_backup_safe_rel "$rel" || ! _restore_backup_allowed "$rel" "$is_dir"; then
+      warn "Снимок содержит недопустимый путь: $name"
+      return 1
+    fi
+  done <<< "$listing"
+  if ! tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions 2>/dev/null; then
+    warn "Не удалось распаковать снимок во временный каталог."
+    return 1
+  fi
+  if [[ -n "$(find "$stage" ! -type f ! -type d -print -quit)" ]]; then
+    warn "Снимок содержит ссылки или устройства — восстановление отменено."
+    return 1
+  fi
+  mapfile -t files < <(find "$stage" -type f | LC_ALL=C sort)
+  for name in "${files[@]}"; do
+    rel="${name#"$stage"/}"
+    [[ "$rel" == "ufw-rules.txt" ]] && continue
+    if ! _restore_backup_allowed "$rel" 0; then
+      warn "Снимок содержит недопустимый файл: $rel"
+      return 1
+    fi
+    restore_files+=("$name")
+  done
+  (( ${#restore_files[@]} )) || {
+    warn "В снимке нет файлов конфигурации для восстановления."
+    return 1
+  }
+  note "Восстановление из снимка: $archive"
+  if [[ -f "$stage/ufw-rules.txt" ]]; then
+    warn "Правила UFW автоматически не восстанавливаются. Список из снимка:"
+    sed 's/^/   /' "$stage/ufw-rules.txt" || true
+  fi
+  for name in "${restore_files[@]}"; do
+    rel="${name#"$stage"/}"
+    dest="/$rel"
+    if (( DRY_RUN )); then
+      printf '   [dry-run] восстановить %s\n' "$dest"
+      continue
+    fi
+    if ! mkdir -p -- "$(dirname -- "$dest")"; then
+      warn "Не удалось создать каталог для $dest."
+      return 1
+    fi
+    tmp="$(dirname -- "$dest")/.$(basename -- "$dest").restore.$$"
+    if ! cp -- "$name" "$tmp"; then
+      rm -f -- "$tmp"
+      warn "Не удалось записать $dest."
+      return 1
+    fi
+    chmod --reference="$name" -- "$tmp" 2>/dev/null || chmod 600 -- "$tmp"
+    chmod u-s,g-s -- "$tmp" 2>/dev/null || true
+    if ! mv -f -- "$tmp" "$dest"; then
+      rm -f -- "$tmp"
+      warn "Не удалось сохранить $dest."
+      return 1
+    fi
+    note "Восстановлен: $dest"
+  done
+  if (( ! DRY_RUN )) && have systemctl; then
+    systemctl daemon-reload >/dev/null 2>&1 || warn "Не удалось выполнить systemctl daemon-reload."
+  fi
+  if (( DRY_RUN )); then
+    note "Dry-run: изменения не внесены."
+  else
+    note "Готово. Перезапустите remnanode/Caddy при необходимости и проверьте selfcheck.sh."
+  fi
+}
+
+restore_config_backup() {
+  local archive="${1:-}" stage rc=0
+  if [[ -z "$archive" ]]; then
+    warn "Не указан архив снимка."
+    return 1
+  fi
+  if [[ ! -f "$archive" || -L "$archive" || ! -r "$archive" ]]; then
+    warn "Архив снимка не найден, не читается или является ссылкой: $archive"
+    return 1
+  fi
+  stage="$(mktemp -d)" || { warn "Не удалось создать временный каталог для снимка."; return 1; }
+  _restore_config_backup_into "$archive" "$stage" || rc=$?
+  rm -rf -- "$stage"
+  return "$rc"
 }
 
 resolve_server_ip() {

@@ -77,6 +77,16 @@ uninstall_node() {
     fi
   fi
 
+  if [[ -f /etc/systemd/system/${SELFCHECK_SERVICE_NAME}.service \
+      || -f /etc/systemd/system/${SELFCHECK_SERVICE_NAME}.timer \
+      || -f "$SELFCHECK_BIN" ]]; then
+    if (( DRY_RUN )); then
+      note "[dry-run] снять таймер selfcheck: ${SELFCHECK_SERVICE_NAME}.timer, $SELFCHECK_BIN"
+    else
+      selfcheck_remove_timer
+    fi
+  fi
+
   if have systemctl; then
     run_cmd systemctl stop caddy || true
     run_cmd systemctl disable caddy || true

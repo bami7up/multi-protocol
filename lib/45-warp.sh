@@ -210,8 +210,7 @@ warp_render_conf() {
   endpoint="$(warp_random_endpoint)"
 
   mkdir -p "$(dirname "$dst")"
-  ( umask 077
-    {
+  {
       printf '[Interface]\n'
       printf 'PrivateKey = %s\n' "$private_key"
       printf 'Address = %s\n' "$addr4"
@@ -235,10 +234,7 @@ warp_render_conf() {
       printf 'AllowedIPs = 0.0.0.0/0\n'
       printf 'Endpoint = %s\n' "$endpoint"
       printf 'PersistentKeepalive = 15\n'
-    } > "$dst"
-  ) || return 1
-  chmod 600 "$dst"
-  return 0
+  } | write_atomic "$dst" 600
 }
 
 # rp_filter: туннель асимметричен by design. Помеченные пакеты уходят через
@@ -261,8 +257,7 @@ warp_relax_rp_filter() {
     for scope in "${touched[@]}"; do
       printf 'net.ipv4.conf.%s.rp_filter = 2\n' "$scope"
     done
-  } > "$WARP_RP_FILTER_FILE"
-  chmod 644 "$WARP_RP_FILTER_FILE"
+  } | write_atomic "$WARP_RP_FILTER_FILE" 644 || return 1
   ok "rp_filter понижен strict → loose (${touched[*]:-нет}) и закреплён в $WARP_RP_FILTER_FILE"
 }
 
@@ -308,8 +303,7 @@ warp_write_watchdog() {
     printf 'STATE_FILE=%q\n' "$WARP_STATE_DIR/watchdog.state"
     printf 'SUBNETS=%q\n' "$WARP_ENDPOINT_SUBNETS"
     printf 'PORTS=%q\n' "$WARP_ENDPOINT_PORTS"
-  } > "$WARP_DIR/watchdog.sh"
-  cat >> "$WARP_DIR/watchdog.sh" <<'WARPWDEOF'
+    cat <<'WARPWDEOF'
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Туннель остановлен оператором — молчим, это не сбой.
@@ -373,9 +367,9 @@ systemctl restart "wg-quick@${IFACE}"
 printf '%s %s\n' "$(( fails + 1 ))" "$now" > "$STATE_FILE"
 echo "WARP watchdog: связи нет (хэндшейк ${age}s, ping $ping_ok). Endpoint → ${endpoint}"
 WARPWDEOF
-  chmod 700 "$WARP_DIR/watchdog.sh"
+  } | write_atomic "$WARP_DIR/watchdog.sh" 700 || return 1
 
-  cat > /etc/systemd/system/remnawave-warp-watchdog.service <<EOF
+  write_atomic /etc/systemd/system/remnawave-warp-watchdog.service 644 <<EOF
 [Unit]
 Description=multi-protocol: WARP tunnel watchdog
 After=wg-quick@${WARP_IFACE}.service
@@ -384,7 +378,7 @@ After=wg-quick@${WARP_IFACE}.service
 Type=oneshot
 ExecStart=$WARP_DIR/watchdog.sh
 EOF
-  cat > /etc/systemd/system/remnawave-warp-watchdog.timer <<'EOF'
+  write_atomic /etc/systemd/system/remnawave-warp-watchdog.timer 644 <<'EOF'
 [Unit]
 Description=multi-protocol: проверка WARP каждые 3 минуты
 
@@ -395,8 +389,6 @@ OnUnitActiveSec=3min
 [Install]
 WantedBy=timers.target
 EOF
-  chmod 644 /etc/systemd/system/remnawave-warp-watchdog.service \
-             /etc/systemd/system/remnawave-warp-watchdog.timer
   systemctl daemon-reload
   systemctl enable --now remnawave-warp-watchdog.timer >/dev/null 2>&1 \
     || warn "Не удалось включить таймер remnawave-warp-watchdog.timer."
@@ -420,8 +412,7 @@ warp_write_cli() {
     printf 'RP_FLAG_FILE=%q\n' "$WARP_RP_FILTER_FILE"
     printf 'SUBNETS=%q\n' "$WARP_ENDPOINT_SUBNETS"
     printf 'PORTS=%q\n' "$WARP_ENDPOINT_PORTS"
-  } > /usr/local/bin/remnawave-warp
-  cat >> /usr/local/bin/remnawave-warp <<'WARPCLIEOF'
+    cat <<'WARPCLIEOF'
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
     echo "remnawave-warp: нужны права root (sudo remnawave-warp $*)"
     exit 1
@@ -550,7 +541,7 @@ case "${1:-status}" in
     *)         echo "Использование: remnawave-warp {status|start|stop|restart|rotate|log|uninstall}"; exit 1 ;;
 esac
 WARPCLIEOF
-  chmod 755 /usr/local/bin/remnawave-warp
+  } | write_atomic /usr/local/bin/remnawave-warp 755 || return 1
   ok "CLI установлен: remnawave-warp (status | rotate | log | uninstall)"
 }
 

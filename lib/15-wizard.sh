@@ -189,7 +189,7 @@ note "Панель управляет нодами, пользователями
 }
 
 write_env_store() {
-( umask 077
+  # Атомарная запись: прерывание не оставит обрезанный env-файл с токенами.
   {
     printf 'export SERVER_IP=%q\n' "$SERVER_IP"
     printf 'export BASE_DOMAIN=%q\n' "$BASE_DOMAIN"
@@ -235,7 +235,7 @@ write_env_store() {
     printf 'export PANEL_IP=%q\n' "${PANEL_IP:-}"
     printf 'export NODE_API_PORT=%q\n' "${NODE_API_PORT:-2222}"
     # Образ тоже сохраняем: иначе повторный запуск без --node-image вернёт latest.
-    printf 'export NODE_IMAGE=%q\n' "${NODE_IMAGE:-remnawave/node:3.4.4}"
+    printf 'export NODE_IMAGE=%q\n' "${NODE_IMAGE:-$NODE_IMAGE_DEFAULT}"
     if [[ -n "${CUSTOM_CORE_URL:-}" ]]; then
       printf 'export CUSTOM_CORE_URL=%q\n' "$CUSTOM_CORE_URL"
     fi
@@ -248,7 +248,7 @@ write_env_store() {
     printf 'export XRAY_TEMPLATE_CHOICE=%q\n' "${XRAY_TEMPLATE_CHOICE:-standard}"
     printf 'export CF_MODE=%s\n' "$(bool_yn "${CF_MODE:-0}")"
     printf 'export QUICK_SETUP=%s\n' "$(bool_yn "${QUICK_SETUP:-0}")"
-    if [[ -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+    if [[ -n "${CLOUDFLARE_API_TOKEN:-}" && "${SAVE_TOKENS:-1}" != 0 ]]; then
       printf 'export CLOUDFLARE_API_TOKEN=%q\n' "$CLOUDFLARE_API_TOKEN"
     fi
     if [[ -n "${CLOUDFLARE_ZONE:-}" ]]; then
@@ -258,12 +258,22 @@ write_env_store() {
     if [[ -n "${REMNAWAVE_PANEL_URL:-}" ]]; then
       printf 'export REMNAWAVE_PANEL_URL=%q\n' "$REMNAWAVE_PANEL_URL"
     fi
-    if [[ -n "${REMNAWAVE_API_TOKEN:-}" ]]; then
+    if [[ -n "${REMNAWAVE_API_TOKEN:-}" && "${SAVE_TOKENS:-1}" != 0 ]]; then
       printf 'export REMNAWAVE_API_TOKEN=%q\n' "$REMNAWAVE_API_TOKEN"
     fi
-  } > "$ENV_STORE"
-)
-# Redirection не меняет права уже существующего файла: если ENV_STORE когда-то
-# создан с 0644, токены остались бы читаемыми. Приводим к 0600 явно.
-chmod 600 "$ENV_STORE"
+    # Уведомления selfcheck: хранятся в том же файле 0600, чтобы таймер
+    # отправлял алерты без ручной настройки окружения systemd.
+    if [[ -n "${SELFCHECK_WEBHOOK_URL:-}" ]]; then
+      printf 'export SELFCHECK_WEBHOOK_URL=%q\n' "$SELFCHECK_WEBHOOK_URL"
+    fi
+    if [[ -n "${SELFCHECK_TELEGRAM_BOT_TOKEN:-}" ]]; then
+      printf 'export SELFCHECK_TELEGRAM_BOT_TOKEN=%q\n' "$SELFCHECK_TELEGRAM_BOT_TOKEN"
+    fi
+    if [[ -n "${SELFCHECK_TELEGRAM_CHAT_ID:-}" ]]; then
+      printf 'export SELFCHECK_TELEGRAM_CHAT_ID=%q\n' "$SELFCHECK_TELEGRAM_CHAT_ID"
+    fi
+  } | write_atomic "$ENV_STORE" 600
+  # Страховка: права уже существующего файла приводятся к 0600 явно (например,
+  # если файл раньше был создан с 0644 или его поправили руками).
+  chmod 600 "$ENV_STORE"
 }
